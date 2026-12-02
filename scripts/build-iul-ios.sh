@@ -59,6 +59,14 @@ build_libs() {
       "$SRC_DIR/tools/ios-symbol-floor.sh" "$build_dir/libiul.a"
     fi
   fi
+  if [ "$rust_target" = "aarch64-apple-ios" ] && [ -x "$SRC_DIR/tools/ios-isa-floor.sh" ]; then
+    local llvm_objdump
+    llvm_objdump="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objdump"
+    if [ -x "$llvm_objdump" ]; then
+      log "Checking iOS ISA floor for $name"
+      "$SRC_DIR/tools/ios-isa-floor.sh" "$build_dir/libiul.a"
+    fi
+  fi
 
   cp "$SRC_DIR/iul.h" "$build_dir/iul.h"
   git -C "$SRC_DIR" rev-parse HEAD > "$build_dir/.iul-libs-sha"
