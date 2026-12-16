@@ -643,6 +643,13 @@ fail:
     {
         free(pty);
     }
+    // Close `outputReadSide` before `ClosePseudoConsole`: on Windows versions
+    // before Windows 11 24H2, `ClosePseudoConsole` can block if the output pipe
+    // stays open and unread.
+    if (outputReadSide != NULL)
+    {
+        CloseHandle(outputReadSide);
+    }
     if (hPty != NULL)
     {
         ClosePseudoConsole(hPty);
@@ -654,10 +661,6 @@ fail:
     if (inputWriteSide != NULL)
     {
         CloseHandle(inputWriteSide);
-    }
-    if (outputReadSide != NULL)
-    {
-        CloseHandle(outputReadSide);
     }
     if (outputWriteSide != NULL)
     {
