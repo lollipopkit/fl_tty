@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:fl_tty/src/pty/bindings_generated.dart' as native;
+import 'package:meta/meta.dart';
 
 final _init = () {
   return native.Dart_InitializeApiDL(NativeApi.initializeApiDLData);
@@ -39,68 +40,62 @@ class Pty {
   }) {
     _ensureInitialized();
 
-    final effectiveEnv = <String, String>{};
+    final effectiveEnv = _buildEffectiveEnvironment(
+      parent: Platform.environment,
+      overrides: environment,
+      isWindows: Platform.isWindows,
+    );
 
-    effectiveEnv['TERM'] = 'xterm-256color';
-    // Without this, tools like "vi" produce sequences that are not UTF-8 friendly
-    effectiveEnv['LANG'] = 'en_US.UTF-8';
-
-    const envValuesToCopy = {
-      'LOGNAME',
-      'USER',
-      'DISPLAY',
-      'LC_TYPE',
-      'HOME',
-      'PATH'
-    };
-
-    for (var entry in Platform.environment.entries) {
-      if (envValuesToCopy.contains(entry.key)) {
-        effectiveEnv[entry.key] = entry.value;
-      }
-    }
-
-    if (environment != null) {
-      for (var entry in environment.entries) {
-        effectiveEnv[entry.key] = entry.value;
-      }
+    final allocatedStrings = <Pointer<Utf8>>[];
+    Pointer<Utf8> allocUtf8(String value) {
+      final ptr = value.toNativeUtf8();
+      allocatedStrings.add(ptr);
+      return ptr;
     }
 
     // build argv
     final argv = calloc<Pointer<Utf8>>(arguments.length + 2);
-    (argv + 0).value = executable.toNativeUtf8();
-    for (var i = 0; i < arguments.length; i++) {
-      (argv + (i + 1)).value = arguments[i].toNativeUtf8();
-    }
-    (argv + (arguments.length + 1)).value = nullptr;
-
-    //build env
     final envp = calloc<Pointer<Utf8>>(effectiveEnv.length + 1);
-    for (var i = 0; i < effectiveEnv.length; i++) {
-      final entry = effectiveEnv.entries.elementAt(i);
-      (envp + i).value = '${entry.key}=${entry.value}'.toNativeUtf8();
-    }
-    (envp + effectiveEnv.length).value = nullptr;
-
     final options = calloc<native.PtyOptions>();
-    options.ref.rows = rows;
-    options.ref.cols = columns;
-    options.ref.executable = executable.toNativeUtf8().cast();
-    options.ref.arguments = argv.cast();
-    options.ref.environment = envp.cast();
-    options.ref.stdout_port = _stdoutPort.sendPort.nativePort;
-    options.ref.exit_port = _exitPort.sendPort.nativePort;
-    options.ref.ackRead = ackRead;
+    try {
+      (argv + 0).value = allocUtf8(executable);
+      for (var i = 0; i < arguments.length; i++) {
+        (argv + (i + 1)).value = allocUtf8(arguments[i]);
+      }
+      (argv + (arguments.length + 1)).value = nullptr;
 
-    if (workingDirectory != null) {
-      options.ref.working_directory = workingDirectory.toNativeUtf8().cast();
-    } else {
-      options.ref.working_directory = nullptr;
+      // build env
+      var envIndex = 0;
+      for (final entry in effectiveEnv.entries) {
+        (envp + envIndex).value = allocUtf8('${entry.key}=${entry.value}');
+        envIndex++;
+      }
+      (envp + effectiveEnv.length).value = nullptr;
+
+      options.ref.rows = rows;
+      options.ref.cols = columns;
+      options.ref.executable = allocUtf8(executable).cast();
+      options.ref.arguments = argv.cast();
+      options.ref.environment = envp.cast();
+      options.ref.stdout_port = _stdoutPort.sendPort.nativePort;
+      options.ref.exit_port = _exitPort.sendPort.nativePort;
+      options.ref.ackRead = ackRead;
+
+      if (workingDirectory != null) {
+        options.ref.working_directory = allocUtf8(workingDirectory).cast();
+      } else {
+        options.ref.working_directory = nullptr;
+      }
+
+      _handle = native.pty_create(options);
+    } finally {
+      for (final ptr in allocatedStrings) {
+        malloc.free(ptr);
+      }
+      calloc.free(argv);
+      calloc.free(envp);
+      calloc.free(options);
     }
-
-    _handle = native.pty_create(options);
-
-    calloc.free(options);
 
     if (_handle == nullptr) {
       throw StateError('Failed to create PTY: ${_getPtyError()}');
@@ -208,6 +203,97 @@ class Pty {
     _exitCodeCompleter.complete(exitCode);
   }
 }
+
+/// Builds the environment map passed to a spawned PTY process.
+///
+/// On Windows, shells such as PowerShell (`pwsh.exe`), Git Bash, WSL, and
+/// Nushell rely on the host Windows environment (`SystemRoot`, `USERPROFILE`,
+/// `APPDATA`, `LOCALAPPDATA`, `TEMP`, `Path`, `PATHEXT`, `PSModulePath`, etc.),
+/// so the full parent environment is preserved with case-insensitive key
+/// merging.
+@visibleForTesting
+Map<String, String> buildPtyEnvironment({
+  required Map<String, String> parent,
+  Map<String, String>? overrides,
+  required bool isWindows,
+}) {
+  if (isWindows) {
+    final result = <String, String>{};
+    final lowerToKey = <String, String>{};
+
+    void put(String key, String value) {
+      final lower = key.toLowerCase();
+      final existing = lowerToKey[lower];
+      if (existing != null && existing != key) {
+        result.remove(existing);
+      }
+      lowerToKey[lower] = key;
+      result[key] = value;
+    }
+
+    for (final entry in parent.entries) {
+      put(entry.key, entry.value);
+    }
+    if (!lowerToKey.containsKey('term')) {
+      put('TERM', 'xterm-256color');
+    }
+    if (!lowerToKey.containsKey('lang')) {
+      put('LANG', 'en_US.UTF-8');
+    }
+    if (overrides != null) {
+      for (final entry in overrides.entries) {
+        put(entry.key, entry.value);
+      }
+    }
+    // CreateProcessW requires Unicode environment blocks to be sorted
+    // case-insensitively by variable name.
+    final sortedEntries = result.entries.toList()
+      ..sort(
+        (a, b) => a.key.toUpperCase().compareTo(b.key.toUpperCase()),
+      );
+    return Map<String, String>.fromEntries(sortedEntries);
+  }
+
+  final effectiveEnv = <String, String>{
+    'TERM': 'xterm-256color',
+    // Without this, tools like "vi" produce sequences that are not UTF-8 friendly.
+    'LANG': 'en_US.UTF-8',
+  };
+
+  const envValuesToCopy = {
+    'LOGNAME',
+    'USER',
+    'DISPLAY',
+    'LC_TYPE',
+    'LC_CTYPE',
+    'LANG',
+    'HOME',
+    'PATH',
+  };
+
+  for (final entry in parent.entries) {
+    if (envValuesToCopy.contains(entry.key)) {
+      effectiveEnv[entry.key] = entry.value;
+    }
+  }
+
+  if (overrides != null) {
+    for (final entry in overrides.entries) {
+      effectiveEnv[entry.key] = entry.value;
+    }
+  }
+  return effectiveEnv;
+}
+
+Map<String, String> _buildEffectiveEnvironment({
+  required Map<String, String> parent,
+  Map<String, String>? overrides,
+  required bool isWindows,
+}) => buildPtyEnvironment(
+  parent: parent,
+  overrides: overrides,
+  isWindows: isWindows,
+);
 
 String? _getPtyError() {
   final error = native.pty_error();

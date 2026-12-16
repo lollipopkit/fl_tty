@@ -6,6 +6,7 @@ export 'src/exec/exec.dart';
 export 'src/exec/file_tail.dart';
 export 'src/exec/local_exec.dart';
 export 'src/exec/local_shell.dart';
+export 'src/exec/local_shell_spec.dart';
 export 'src/exec/process_tree.dart';
 export 'src/exec/shell_backend.dart';
 export 'src/iul/ios_rootfs.dart';
