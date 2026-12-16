@@ -474,6 +474,14 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
         goto fail;
     }
 
+    // ConPTY duplicates the pipe ends it owns; close our copies now so they do
+    // not leak on success and ReadFile(outputReadSide) sees EOF when the
+    // pseudoconsole closes.
+    CloseHandle(inputReadSide);
+    inputReadSide = NULL;
+    CloseHandle(outputWriteSide);
+    outputWriteSide = NULL;
+
     startupInfo.StartupInfo.cb = sizeof(startupInfo);
 
     startupInfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
