@@ -1,4 +1,7 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
 #include <Windows.h>
 
 #include "flutter_pty.h"
@@ -7,146 +10,287 @@
 #include "include/dart_api_dl.h"
 #include "include/dart_native_api.h"
 
+static LPWSTR utf8_to_wide(const char *str)
+{
+    if (str == NULL)
+    {
+        return NULL;
+    }
+
+    int len = MultiByteToWideChar(CP_UTF8, 0, str, -1, NULL, 0);
+    if (len <= 0)
+    {
+        return NULL;
+    }
+
+    LPWSTR wide = (LPWSTR)malloc((size_t)len * sizeof(WCHAR));
+    if (wide == NULL)
+    {
+        return NULL;
+    }
+
+    if (MultiByteToWideChar(CP_UTF8, 0, str, -1, wide, len) <= 0)
+    {
+        free(wide);
+        return NULL;
+    }
+
+    return wide;
+}
+
+static BOOL arg_needs_quotes(const WCHAR *arg)
+{
+    if (arg[0] == 0)
+    {
+        return TRUE;
+    }
+    for (const WCHAR *p = arg; *p != 0; p++)
+    {
+        if (*p == L' ' || *p == L'\t' || *p == L'\n' || *p == L'\v' || *p == L'"')
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Computes wide-character length for a single Windows CreateProcessW argument
+ * following CommandLineToArgvW quoting rules. */
+static size_t quoted_arg_len(const WCHAR *arg)
+{
+    if (!arg_needs_quotes(arg))
+    {
+        return wcslen(arg);
+    }
+
+    size_t len = 2; // surrounding quotes
+    size_t backslashes = 0;
+    for (const WCHAR *p = arg; *p != 0; p++)
+    {
+        if (*p == L'\\')
+        {
+            backslashes++;
+        }
+        else if (*p == L'"')
+        {
+            len += backslashes * 2 + 2; // 2n backslashes + \"
+            backslashes = 0;
+        }
+        else
+        {
+            len += backslashes + 1;
+            backslashes = 0;
+        }
+    }
+    len += backslashes * 2; // double trailing backslashes before closing quote
+    return len;
+}
+
+static WCHAR *append_quoted_arg(WCHAR *dst, const WCHAR *arg)
+{
+    if (!arg_needs_quotes(arg))
+    {
+        size_t len = wcslen(arg);
+        memcpy(dst, arg, len * sizeof(WCHAR));
+        return dst + len;
+    }
+
+    *dst++ = L'"';
+    size_t backslashes = 0;
+    for (const WCHAR *p = arg; *p != 0; p++)
+    {
+        if (*p == L'\\')
+        {
+            backslashes++;
+        }
+        else if (*p == L'"')
+        {
+            for (size_t i = 0; i < backslashes * 2 + 1; i++)
+            {
+                *dst++ = L'\\';
+            }
+            *dst++ = L'"';
+            backslashes = 0;
+        }
+        else
+        {
+            for (size_t i = 0; i < backslashes; i++)
+            {
+                *dst++ = L'\\';
+            }
+            backslashes = 0;
+            *dst++ = *p;
+        }
+    }
+    for (size_t i = 0; i < backslashes * 2; i++)
+    {
+        *dst++ = L'\\';
+    }
+    *dst++ = L'"';
+    return dst;
+}
+
 static LPWSTR build_command(char *executable, char **arguments)
 {
-    int command_length = 0;
+    // Dart builds POSIX-style argv where argv[0] == executable and extra
+    // arguments start at argv[1]. Avoid duplicating executable on Windows.
+    size_t arg_count = 0;
+    char **extra_args = NULL;
 
     if (executable != NULL)
     {
-        command_length += (int)strlen(executable);
+        arg_count = 1;
+        if (arguments != NULL && arguments[0] != NULL)
+        {
+            extra_args = &arguments[1];
+        }
+    }
+    else if (arguments != NULL)
+    {
+        extra_args = arguments;
     }
 
-    if (arguments != NULL)
+    if (extra_args != NULL)
     {
-        int i = 0;
-
-        while (arguments[i] != NULL)
+        for (size_t i = 0; extra_args[i] != NULL; i++)
         {
-            command_length += (int)strlen(arguments[i]) + 1;
-            i++;
+            arg_count++;
         }
     }
 
-    LPWSTR command = malloc((command_length + 1) * sizeof(WCHAR));
+    if (arg_count == 0)
+    {
+        LPWSTR empty = (LPWSTR)malloc(sizeof(WCHAR));
+        if (empty != NULL)
+        {
+            empty[0] = 0;
+        }
+        return empty;
+    }
 
+    LPWSTR *wide_args = (LPWSTR *)calloc(arg_count, sizeof(LPWSTR));
+    if (wide_args == NULL)
+    {
+        return NULL;
+    }
+
+    size_t idx = 0;
+    if (executable != NULL)
+    {
+        wide_args[idx] = utf8_to_wide(executable);
+        if (wide_args[idx] == NULL)
+        {
+            free(wide_args);
+            return NULL;
+        }
+        idx++;
+    }
+    if (extra_args != NULL)
+    {
+        for (size_t i = 0; extra_args[i] != NULL; i++)
+        {
+            wide_args[idx] = utf8_to_wide(extra_args[i]);
+            if (wide_args[idx] == NULL)
+            {
+                for (size_t j = 0; j < idx; j++)
+                {
+                    free(wide_args[j]);
+                }
+                free(wide_args);
+                return NULL;
+            }
+            idx++;
+        }
+    }
+
+    size_t total_len = 0;
+    for (size_t i = 0; i < arg_count; i++)
+    {
+        if (i > 0)
+        {
+            total_len += 1; // space separator
+        }
+        total_len += quoted_arg_len(wide_args[i]);
+    }
+
+    LPWSTR command = (LPWSTR)malloc((total_len + 1) * sizeof(WCHAR));
     if (command != NULL)
     {
-        int i = 0;
-
-        if (executable != NULL)
+        WCHAR *cursor = command;
+        for (size_t i = 0; i < arg_count; i++)
         {
-            int j = 0;
-
-            while (executable[j] != 0)
+            if (i > 0)
             {
-                command[i] = (WCHAR)executable[j];
-                i++;
-                j++;
+                *cursor++ = L' ';
             }
+            cursor = append_quoted_arg(cursor, wide_args[i]);
         }
-
-        if (arguments != NULL)
-        {
-            int j = 0;
-
-            while (arguments[j] != NULL)
-            {
-                command[i++] = ' ';
-
-                int k = 0;
-
-                while (arguments[j][k] != 0)
-                {
-                    command[i] = (WCHAR)arguments[j][k];
-                    i++;
-                    k++;
-                }
-
-                j++;
-            }
-        }
-
-        command[i] = 0;
+        *cursor = 0;
     }
+
+    for (size_t i = 0; i < arg_count; i++)
+    {
+        free(wide_args[i]);
+    }
+    free(wide_args);
 
     return command;
 }
 
 static LPWSTR build_environment(char **environment)
 {
-    LPWSTR environment_block = NULL;
-    int environment_block_length = 0;
+    size_t total_len = 0;
+    size_t count = 0;
 
     if (environment != NULL)
     {
-        int i = 0;
-
-        while (environment[i] != NULL)
+        while (environment[count] != NULL)
         {
-            environment_block_length += (int)strlen(environment[i]) + 1;
-            i++;
+            int len = MultiByteToWideChar(CP_UTF8, 0, environment[count], -1, NULL, 0);
+            if (len > 0)
+            {
+                total_len += (size_t)len; // includes trailing NUL
+            }
+            count++;
         }
     }
 
-    environment_block = malloc((environment_block_length + 1) * sizeof(WCHAR));
-
-    if (environment_block != NULL)
+    // Double-NUL terminated block (at least 2 WCHARs when empty).
+    size_t alloc_len = (total_len == 0 ? 1 : total_len) + 1;
+    LPWSTR environment_block = (LPWSTR)malloc(alloc_len * sizeof(WCHAR));
+    if (environment_block == NULL)
     {
-        int i = 0;
+        return NULL;
+    }
 
-        if (environment != NULL)
+    WCHAR *cursor = environment_block;
+    if (total_len == 0)
+    {
+        *cursor++ = 0;
+    }
+    else
+    {
+        for (size_t i = 0; i < count; i++)
         {
-            int j = 0;
-
-            while (environment[j] != NULL)
+            int len = MultiByteToWideChar(CP_UTF8, 0, environment[i], -1, NULL, 0);
+            if (len <= 0)
             {
-                int k = 0;
-
-                while (environment[j][k] != 0)
-                {
-                    environment_block[i] = (WCHAR)environment[j][k];
-                    i++;
-                    k++;
-                }
-
-                environment_block[i++] = 0;
-
-                j++;
+                continue;
+            }
+            if (MultiByteToWideChar(CP_UTF8, 0, environment[i], -1, cursor, len) > 0)
+            {
+                cursor += len;
             }
         }
-
-        environment_block[i] = 0;
     }
+    *cursor = 0;
 
     return environment_block;
 }
 
 static LPWSTR build_working_directory(char *working_directory)
 {
-    if (working_directory == NULL)
-    {
-        return NULL;
-    }
-
-    int working_directory_length = (int)strlen(working_directory);
-
-    LPWSTR working_directory_block = malloc((working_directory_length + 1) * sizeof(WCHAR));
-
-    if (working_directory_block == NULL)
-    {
-        return NULL;
-    }
-
-    int i = 0;
-
-    while (working_directory[i] != 0)
-    {
-        working_directory_block[i] = (WCHAR)working_directory[i++];
-    }
-
-    working_directory_block[i] = 0;
-
-    return working_directory_block;
+    return utf8_to_wide(working_directory);
 }
 
 typedef struct ReadLoopOptions
@@ -354,6 +498,11 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     }
 
     LPWSTR command = build_command(options->executable, options->arguments);
+    if (command == NULL)
+    {
+        error_message = "Failed to build command line";
+        return NULL;
+    }
 
     LPWSTR environment_block = build_environment(options->environment);
 

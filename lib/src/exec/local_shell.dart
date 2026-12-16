@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fl_lib/fl_lib.dart';
+import 'package:fl_tty/src/config.dart';
+import 'package:fl_tty/src/exec/local_shell_spec.dart';
 import 'package:fl_tty/src/pty/pty.dart';
 import 'package:fl_tty/src/rootfs/android_rootfs.dart';
 import 'package:fl_tty/src/exec/shell_backend.dart';
@@ -17,7 +19,7 @@ import 'package:fl_tty/src/exec/shell_backend.dart';
 /// Android the shell is whatever toybox provides — see [isSupported], which is
 /// the only thing a caller should ask.
 class LocalShellBackend implements ShellBackend {
-  LocalShellBackend({this.inRootfs = false, this.profileId});
+  LocalShellBackend({this.inRootfs = false, this.profileId, this.shell});
 
   /// Which installed system, when [inRootfs], or null for the selected one.
   ///
@@ -28,6 +30,17 @@ class LocalShellBackend implements ShellBackend {
   /// Whether shells start inside the Linux userland rather than the platform's
   /// own. Only Android has one — see [AndroidRootfs].
   final bool inRootfs;
+
+  /// Optional per-backend interactive shell override; when null, [openShell]
+  /// reads [FlTty.settings.localShell] and falls back to [defaultShellPath].
+  final LocalShellSpec? shell;
+
+  String? _activeShellPath;
+
+  /// Executable path of the interactive shell started by this backend, or the
+  /// configured shell before [openShell] runs.
+  String get activeShellPath =>
+      _activeShellPath ?? (shell ?? resolveShellSpec()).executable;
 
   /// Whether this build has a shell to give.
   ///
@@ -56,21 +69,67 @@ class LocalShellBackend implements ShellBackend {
   /// [Pfs.isMacSandboxed] rather than a second reading of the environment.
   static bool get isSandboxed => Pfs.isMacSandboxed;
 
-  /// The user's own shell where the OS says so, and a shell that certainly
-  /// exists where it does not.
-  ///
-  /// `$SHELL` rather than a hard-coded path, because a terminal that ignores
-  /// which shell someone chose is a terminal they have to `exec` out of every
-  /// time they open it.
-  static String get shellPath {
+  /// The OS-provided default interactive shell: `COMSPEC` / `cmd.exe` on
+  /// Windows, `/system/bin/sh` on Android, and `$SHELL` / `/bin/sh` elsewhere.
+  static String get defaultShellPath {
     if (Platform.isWindows) {
-      return Platform.environment['COMSPEC'] ?? 'cmd.exe';
+      final comspec = envValue(
+        Platform.environment,
+        'COMSPEC',
+        caseInsensitive: true,
+      )?.trim();
+      return comspec != null && comspec.isNotEmpty ? comspec : 'cmd.exe';
     }
     if (Platform.isAndroid) return '/system/bin/sh';
-    final preferred = Platform.environment['SHELL'];
+    final preferred = Platform.environment['SHELL']?.trim();
     if (preferred != null && preferred.isNotEmpty) return preferred;
     return '/bin/sh';
   }
+
+  /// Non-interactive command runner used by [execute] and [ProcessExec].
+  ///
+  /// Always uses `COMSPEC` / `cmd.exe` on Windows, `/system/bin/sh` on
+  /// Android, and POSIX `/bin/sh` on macOS/Linux — decoupled from both
+  /// `FlTty.settings.localShell` and the user's login `$SHELL` (e.g. fish or
+  /// nushell) so internal probes and `-c` / `/D /C` commands remain reliable.
+  static String get execShellPath {
+    if (Platform.isWindows) {
+      final comspec = envValue(
+        Platform.environment,
+        'COMSPEC',
+        caseInsensitive: true,
+      )?.trim();
+      return comspec != null && comspec.isNotEmpty ? comspec : 'cmd.exe';
+    }
+    if (Platform.isAndroid) return '/system/bin/sh';
+    return '/bin/sh';
+  }
+
+  /// Resolves the interactive terminal shell spec from [configured] (or
+  /// [FlTty.settings.localShell]), falling back to [defaultShellPath].
+  static LocalShellSpec resolveShellSpec({
+    String? configured,
+    bool? isAndroid,
+    bool? isWindows,
+    bool Function(String path)? fileExists,
+  }) {
+    if (isAndroid ?? Platform.isAndroid) {
+      return LocalShellSpec(executable: defaultShellPath);
+    }
+    final raw = (configured ?? FlTty.settings.localShell).trim();
+    if (raw.isNotEmpty) {
+      final parsed = LocalShellSpec.parse(
+        raw,
+        isWindows: isWindows,
+        fileExists: fileExists,
+      );
+      if (parsed != null) return parsed;
+    }
+    return LocalShellSpec(executable: defaultShellPath);
+  }
+
+  /// Effective interactive terminal shell executable path.
+  static String get shellPath => resolveShellSpec().executable;
 
   /// Where a new shell starts, or null where there is nowhere to say.
   ///
@@ -84,7 +143,9 @@ class LocalShellBackend implements ShellBackend {
   static String? get homeDir {
     if (Platform.isAndroid) return Paths.doc;
     final env = Platform.environment;
-    final home = Platform.isWindows ? env['USERPROFILE'] : env['HOME'];
+    final home = Platform.isWindows
+        ? envValue(env, 'USERPROFILE', caseInsensitive: true)
+        : env['HOME'];
     return home?.isNotEmpty == true ? home : null;
   }
 
@@ -109,24 +170,84 @@ class LocalShellBackend implements ShellBackend {
     required int height,
     Map<String, String>? environment,
   }) async {
+    if (_closed) {
+      throw StateError('This local shell backend is closed');
+    }
     final guest = inRootfs
         ? await AndroidRootfs.enter(profileId: profileId)
         : null;
     if (inRootfs && guest == null) {
       throw StateError('The selected Linux system is no longer available.');
     }
-    try {
-      return _start(
-        guest?.executable ?? shellPath,
-        arguments: guest?.arguments ?? const [],
+    if (guest != null) {
+      try {
+        final session = _start(
+          guest.executable,
+          arguments: guest.arguments,
+          width: width,
+          height: height,
+          environment: environment,
+          onDone: guest.release,
+        );
+        _activeShellPath = guest.executable;
+        return session;
+      } catch (_) {
+        guest.release();
+        rethrow;
+      }
+    }
+
+    final spec = shell ?? resolveShellSpec();
+    final fallback = LocalShellSpec(executable: defaultShellPath);
+    final isCustom = spec != fallback;
+    final resolvedCustom = isCustom
+        ? LocalShellSpec.resolveExecutable(spec.executable)
+        : spec.executable;
+
+    if (isCustom && resolvedCustom == null) {
+      Loggers.app.warning(
+        'Configured local shell "${spec.executable}" not found; '
+        'falling back to "${fallback.executable}"',
+      );
+      final session = _start(
+        fallback.executable,
+        arguments: const [],
         width: width,
         height: height,
         environment: environment,
-        onDone: guest?.release,
       );
-    } catch (_) {
-      guest?.release();
-      rethrow;
+      _activeShellPath = fallback.executable;
+      return session;
+    }
+
+    final targetExec = resolvedCustom ?? spec.executable;
+    try {
+      final session = _start(
+        targetExec,
+        arguments: spec.arguments,
+        width: width,
+        height: height,
+        environment: environment,
+      );
+      _activeShellPath = targetExec;
+      return session;
+    } catch (e, s) {
+      if (!isCustom) rethrow;
+      Loggers.app.warning(
+        'Failed to start custom local shell "$spec"; '
+        'falling back to "${fallback.executable}"',
+        e,
+        s,
+      );
+      final session = _start(
+        fallback.executable,
+        arguments: const [],
+        width: width,
+        height: height,
+        environment: environment,
+      );
+      _activeShellPath = fallback.executable;
+      return session;
     }
   }
 
@@ -155,7 +276,7 @@ class LocalShellBackend implements ShellBackend {
         // normal process here also gives cmd.exe the complete Windows
         // environment rather than flutter_pty's POSIX-only subset.
         final process = await Process.start(
-          shellPath,
+          execShellPath,
           ['/D', '/C', command],
           workingDirectory: homeDir,
           environment: environment,
@@ -171,7 +292,7 @@ class LocalShellBackend implements ShellBackend {
         return session;
       }
       return _start(
-        guest?.executable ?? shellPath,
+        guest?.executable ?? execShellPath,
         arguments:
             guest?.arguments ??
             // `/C` on Windows, where `cmd` spells the same idea differently and

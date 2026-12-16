@@ -97,7 +97,7 @@ class ProcessExec extends LocalExec implements CommandByteExec {
     OnExecOutput? onStderr,
     Future<void>? cancel,
   }) async {
-    final shell = LocalShellBackend.shellPath;
+    final shell = LocalShellBackend.execShellPath;
     final flag = Platform.isWindows ? '/C' : '-c';
 
     // The same two shapes [SshExec] gives it: with no [entry] the script is the
@@ -211,7 +211,7 @@ class ProcessExec extends LocalExec implements CommandByteExec {
     if (inRootfs) {
       throw UnsupportedError('Byte streams run on the host, not in a userland');
     }
-    final shell = LocalShellBackend.shellPath;
+    final shell = LocalShellBackend.execShellPath;
     final arguments = [Platform.isWindows ? '/C' : '-c', command];
     // A session is always cancellable, so it gets the group [run] gives a
     // cancellable command: the shell is not the only process reading stdin

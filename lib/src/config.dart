@@ -23,6 +23,9 @@ abstract interface class FlTtySettings {
   /// The resolvers a guest is given, as typed; empty for [FlTty.defaultDns].
   String get dns;
 
+  /// Interactive host terminal shell command override; empty for OS default.
+  String get localShell;
+
   /// The last manifest accepted: its serial, its bytes and its signature,
   /// base64. Empty or 0 when none has been.
   int get manifestSerial;
@@ -46,6 +49,8 @@ final class MemoryTtySettings implements FlTtySettings {
   Map<String, String> mirrors = const {};
   @override
   String dns = '';
+  @override
+  String localShell = '';
   @override
   int manifestSerial = 0;
   @override
