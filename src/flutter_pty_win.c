@@ -434,16 +434,31 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     HANDLE outputReadSide = NULL;
     HANDLE outputWriteSide = NULL;
 
+    HPCON hPty = NULL;
+    STARTUPINFOEX startupInfo;
+    ZeroMemory(&startupInfo, sizeof(startupInfo));
+    BOOL attrListInitialized = FALSE;
+
+    LPWSTR command = NULL;
+    LPWSTR environment_block = NULL;
+    LPWSTR working_directory = NULL;
+
+    PROCESS_INFORMATION processInfo;
+    ZeroMemory(&processInfo, sizeof(processInfo));
+
+    HANDLE mutex = NULL;
+    PtyHandle *pty = NULL;
+
     if (!CreatePipe(&inputReadSide, &inputWriteSide, NULL, 0))
     {
         error_message = "Failed to create input pipe";
-        return NULL;
+        goto fail;
     }
 
     if (!CreatePipe(&outputReadSide, &outputWriteSide, NULL, 0))
     {
         error_message = "Failed to create output pipe";
-        return NULL;
+        goto fail;
     }
 
     COORD size;
@@ -451,19 +466,14 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     size.X = options->cols;
     size.Y = options->rows;
 
-    HPCON hPty;
-
     HRESULT result = CreatePseudoConsole(size, inputReadSide, outputWriteSide, 0, &hPty);
 
     if (FAILED(result))
     {
         error_message = "Failed to create pseudo console";
-        return NULL;
+        goto fail;
     }
 
-    STARTUPINFOEX startupInfo;
-
-    ZeroMemory(&startupInfo, sizeof(startupInfo));
     startupInfo.StartupInfo.cb = sizeof(startupInfo);
 
     startupInfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -471,17 +481,23 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     startupInfo.StartupInfo.hStdOutput = NULL;
     startupInfo.StartupInfo.hStdError = NULL;
 
-    SIZE_T bytesRequired;
+    SIZE_T bytesRequired = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &bytesRequired);
     startupInfo.lpAttributeList = (PPROC_THREAD_ATTRIBUTE_LIST)malloc(bytesRequired);
+    if (startupInfo.lpAttributeList == NULL)
+    {
+        error_message = "Failed to allocate proc thread attribute list";
+        goto fail;
+    }
 
     BOOL ok = InitializeProcThreadAttributeList(startupInfo.lpAttributeList, 1, 0, &bytesRequired);
 
     if (!ok)
     {
         error_message = "Failed to initialize proc thread attribute list";
-        return NULL;
+        goto fail;
     }
+    attrListInitialized = TRUE;
 
     ok = UpdateProcThreadAttribute(startupInfo.lpAttributeList,
                                    0,
@@ -494,24 +510,19 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     if (!ok)
     {
         error_message = "Failed to update proc thread attribute list";
-        return NULL;
+        goto fail;
     }
 
-    LPWSTR command = build_command(options->executable, options->arguments);
+    command = build_command(options->executable, options->arguments);
     if (command == NULL)
     {
         error_message = "Failed to build command line";
-        return NULL;
+        goto fail;
     }
 
-    LPWSTR environment_block = build_environment(options->environment);
+    environment_block = build_environment(options->environment);
 
-    LPWSTR working_directory = build_working_directory(options->working_directory);
-
-    PROCESS_INFORMATION processInfo;
-    ZeroMemory(&processInfo, sizeof(processInfo));
-
-    Sleep(1000);
+    working_directory = build_working_directory(options->working_directory);
 
     ok = CreateProcessW(NULL,
                         command,
@@ -524,19 +535,19 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
                         &startupInfo.StartupInfo,
                         &processInfo);
 
-    if (command != NULL)
-    {
-        free(command);
-    }
+    free(command);
+    command = NULL;
 
     if (environment_block != NULL)
     {
         free(environment_block);
+        environment_block = NULL;
     }
 
     if (working_directory != NULL)
     {
         free(working_directory);
+        working_directory = NULL;
     }
 
     if (!ok)
@@ -544,30 +555,38 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
         error_message = "Failed to create process";
         DWORD error = GetLastError();
         printf("error no: %d\n", error);
-        return NULL;
+        goto fail;
     }
 
-    // free(startupInfo.lpAttributeList);
+    DeleteProcThreadAttributeList(startupInfo.lpAttributeList);
+    attrListInitialized = FALSE;
+    free(startupInfo.lpAttributeList);
+    startupInfo.lpAttributeList = NULL;
 
-    // CloseHandle(processInfo.hThread);
+    CloseHandle(processInfo.hThread);
+    processInfo.hThread = NULL;
 
-    HANDLE mutex = CreateSemaphore(
+    pty = malloc(sizeof(PtyHandle));
+    if (pty == NULL)
+    {
+        error_message = "Failed to allocate pty handle";
+        goto fail;
+    }
+
+    mutex = CreateSemaphore(
         NULL, // default security attributes
         1,    // initial count
         1,    // maximum count
         NULL);
+    if (mutex == NULL)
+    {
+        error_message = "Failed to create semaphore";
+        goto fail;
+    }
 
     start_read_thread(outputReadSide, options->stdout_port, mutex, options->ackRead);
 
     start_wait_exit_thread(processInfo.hProcess, options->exit_port, mutex);
-
-    PtyHandle *pty = malloc(sizeof(PtyHandle));
-
-    if (pty == NULL)
-    {
-        error_message = "Failed to allocate pty handle";
-        return NULL;
-    }
 
     pty->inputWriteSide = inputWriteSide;
     pty->outputReadSide = outputReadSide;
@@ -577,6 +596,66 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     pty->hMutex = mutex;
 
     return pty;
+
+fail:
+    if (command != NULL)
+    {
+        free(command);
+    }
+    if (environment_block != NULL)
+    {
+        free(environment_block);
+    }
+    if (working_directory != NULL)
+    {
+        free(working_directory);
+    }
+    if (attrListInitialized)
+    {
+        DeleteProcThreadAttributeList(startupInfo.lpAttributeList);
+    }
+    if (startupInfo.lpAttributeList != NULL)
+    {
+        free(startupInfo.lpAttributeList);
+    }
+    if (processInfo.hThread != NULL)
+    {
+        CloseHandle(processInfo.hThread);
+    }
+    if (processInfo.hProcess != NULL)
+    {
+        TerminateProcess(processInfo.hProcess, 1);
+        CloseHandle(processInfo.hProcess);
+    }
+    if (mutex != NULL)
+    {
+        CloseHandle(mutex);
+    }
+    if (pty != NULL)
+    {
+        free(pty);
+    }
+    if (hPty != NULL)
+    {
+        ClosePseudoConsole(hPty);
+    }
+    if (inputReadSide != NULL)
+    {
+        CloseHandle(inputReadSide);
+    }
+    if (inputWriteSide != NULL)
+    {
+        CloseHandle(inputWriteSide);
+    }
+    if (outputReadSide != NULL)
+    {
+        CloseHandle(outputReadSide);
+    }
+    if (outputWriteSide != NULL)
+    {
+        CloseHandle(outputWriteSide);
+    }
+    return NULL;
 }
 
 FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)

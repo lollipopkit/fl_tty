@@ -38,71 +38,77 @@ class Pty {
     int columns = 80,
     bool ackRead = false,
   }) {
-    _ensureInitialized();
-
-    final effectiveEnv = _buildEffectiveEnvironment(
-      parent: Platform.environment,
-      overrides: environment,
-      isWindows: Platform.isWindows,
-    );
-
-    final allocatedStrings = <Pointer<Utf8>>[];
-    Pointer<Utf8> allocUtf8(String value) {
-      final ptr = value.toNativeUtf8();
-      allocatedStrings.add(ptr);
-      return ptr;
-    }
-
-    // build argv
-    final argv = calloc<Pointer<Utf8>>(arguments.length + 2);
-    final envp = calloc<Pointer<Utf8>>(effectiveEnv.length + 1);
-    final options = calloc<native.PtyOptions>();
     try {
-      (argv + 0).value = allocUtf8(executable);
-      for (var i = 0; i < arguments.length; i++) {
-        (argv + (i + 1)).value = allocUtf8(arguments[i]);
-      }
-      (argv + (arguments.length + 1)).value = nullptr;
+      _ensureInitialized();
 
-      // build env
-      var envIndex = 0;
-      for (final entry in effectiveEnv.entries) {
-        (envp + envIndex).value = allocUtf8('${entry.key}=${entry.value}');
-        envIndex++;
-      }
-      (envp + effectiveEnv.length).value = nullptr;
+      final effectiveEnv = _buildEffectiveEnvironment(
+        parent: Platform.environment,
+        overrides: environment,
+        isWindows: Platform.isWindows,
+      );
 
-      options.ref.rows = rows;
-      options.ref.cols = columns;
-      options.ref.executable = allocUtf8(executable).cast();
-      options.ref.arguments = argv.cast();
-      options.ref.environment = envp.cast();
-      options.ref.stdout_port = _stdoutPort.sendPort.nativePort;
-      options.ref.exit_port = _exitPort.sendPort.nativePort;
-      options.ref.ackRead = ackRead;
-
-      if (workingDirectory != null) {
-        options.ref.working_directory = allocUtf8(workingDirectory).cast();
-      } else {
-        options.ref.working_directory = nullptr;
+      final allocatedStrings = <Pointer<Utf8>>[];
+      Pointer<Utf8> allocUtf8(String value) {
+        final ptr = value.toNativeUtf8();
+        allocatedStrings.add(ptr);
+        return ptr;
       }
 
-      _handle = native.pty_create(options);
-    } finally {
-      for (final ptr in allocatedStrings) {
-        malloc.free(ptr);
+      // build argv
+      final argv = calloc<Pointer<Utf8>>(arguments.length + 2);
+      final envp = calloc<Pointer<Utf8>>(effectiveEnv.length + 1);
+      final options = calloc<native.PtyOptions>();
+      try {
+        (argv + 0).value = allocUtf8(executable);
+        for (var i = 0; i < arguments.length; i++) {
+          (argv + (i + 1)).value = allocUtf8(arguments[i]);
+        }
+        (argv + (arguments.length + 1)).value = nullptr;
+
+        // build env
+        var envIndex = 0;
+        for (final entry in effectiveEnv.entries) {
+          (envp + envIndex).value = allocUtf8('${entry.key}=${entry.value}');
+          envIndex++;
+        }
+        (envp + effectiveEnv.length).value = nullptr;
+
+        options.ref.rows = rows;
+        options.ref.cols = columns;
+        options.ref.executable = allocUtf8(executable).cast();
+        options.ref.arguments = argv.cast();
+        options.ref.environment = envp.cast();
+        options.ref.stdout_port = _stdoutPort.sendPort.nativePort;
+        options.ref.exit_port = _exitPort.sendPort.nativePort;
+        options.ref.ackRead = ackRead;
+
+        if (workingDirectory != null) {
+          options.ref.working_directory = allocUtf8(workingDirectory).cast();
+        } else {
+          options.ref.working_directory = nullptr;
+        }
+
+        _handle = native.pty_create(options);
+      } finally {
+        for (final ptr in allocatedStrings) {
+          malloc.free(ptr);
+        }
+        calloc.free(argv);
+        calloc.free(envp);
+        calloc.free(options);
       }
-      calloc.free(argv);
-      calloc.free(envp);
-      calloc.free(options);
+
+      if (_handle == nullptr) {
+        throw StateError('Failed to create PTY: ${_getPtyError()}');
+      }
+
+      _output;
+      _exitPort.first.then(_onExitCode);
+    } catch (_) {
+      _stdoutPort.close();
+      _exitPort.close();
+      rethrow;
     }
-
-    if (_handle == nullptr) {
-      throw StateError('Failed to create PTY: ${_getPtyError()}');
-    }
-
-    _output;
-    _exitPort.first.then(_onExitCode);
   }
 
   final _stdoutPort = ReceivePort();
