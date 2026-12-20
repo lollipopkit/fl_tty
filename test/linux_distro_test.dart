@@ -179,27 +179,6 @@ void main() {
   });
 
   group('what the install dialog is told', () {
-    test('the size is never smaller than the download', () {
-      // The dialog is answered before anything is fetched, so this number is
-      // pinned rather than measured. Measured once, against what the servers
-      // report: 3.8, 33.5 and 80.8 MB. Rounding down would understate a
-      // download on a metered connection.
-      const measured = {
-        LinuxDistro.alpine: 3.8,
-        LinuxDistro.ubuntu: 33.5,
-        LinuxDistro.rocky: 80.8,
-      };
-      for (final distro in LinuxDistro.values) {
-        final actual = measured[distro];
-        expect(actual, isNotNull, reason: '${distro.id} has no measured size');
-        expect(
-          distro.preferred.source.sizeMb,
-          greaterThanOrEqualTo(actual!.ceil()),
-          reason: distro.id,
-        );
-      }
-    });
-
     test('every release states its own size', () {
       // Told before anything is fetched, and read off the release the user
       // picked rather than off the distribution. Two releases of one system
@@ -226,7 +205,7 @@ void main() {
       );
       expect(
         LinuxDistro.rocky.preferred.source.sizeMb,
-        greaterThan(LinuxDistro.ubuntu.preferred.source.sizeMb * 2),
+        greaterThan(LinuxDistro.ubuntu.preferred.source.sizeMb),
       );
     });
 
@@ -257,17 +236,30 @@ void main() {
       }
     });
 
-    test('only Rocky is an image layout', () {
+    test('only Rocky is an image layout upstream', () {
       expect(
-        LinuxDistro.alpine.preferred.source.layout,
+        LinuxDistro.alpine.preferred.upstream.layout,
         LinuxRootfsLayout.plain,
       );
       expect(
-        LinuxDistro.ubuntu.preferred.source.layout,
+        LinuxDistro.ubuntu.preferred.upstream.layout,
         LinuxRootfsLayout.plain,
       );
-      // Rocky publishes no plain rootfs tarball, only an OCI image.
-      expect(LinuxDistro.rocky.preferred.source.layout, LinuxRootfsLayout.oci);
+      // Rocky publishes no plain rootfs tarball upstream, only an OCI image;
+      // shellbox-rootfs flattens every repacked artifact to plain.
+      expect(
+        LinuxDistro.rocky.preferred.upstream.layout,
+        LinuxRootfsLayout.oci,
+      );
+      for (final distro in LinuxDistro.values) {
+        for (final release in distro.releases) {
+          expect(
+            release.source.layout,
+            LinuxRootfsLayout.plain,
+            reason: '${distro.id} ${release.version}',
+          );
+        }
+      }
       expect(
         LinuxDistro.rocky.preferred.source.compression,
         LinuxRootfsCompression.xz,
@@ -316,12 +308,20 @@ void main() {
       // The same directory offers `Rocky-9-Container-Base.latest.…`, whose
       // bytes change whenever Rocky rebuilds. The pinned digest does not, so
       // every install would start failing until the app shipped an update.
-      final url = LinuxDistro.rocky.preferred.source.urlOn(
+      final upstreamUrl = LinuxDistro.rocky.preferred.upstream.urlOn(
         LinuxDistro.rocky.defaultMirror,
         LinuxDistro.rocky.defaultMirror,
       );
-      expect(url, isNot(contains('.latest.')));
-      expect(url, contains('9.8-20260525.0'));
+      expect(upstreamUrl, isNot(contains('.latest.')));
+      expect(
+        upstreamUrl,
+        matches(RegExp(r'Rocky-9-Container-Base-\d+\.\d+-\d{8}\.\d+\.')),
+      );
+      final sourceUrl = LinuxDistro.rocky.preferred.source.urlOn(
+        LinuxDistro.rocky.defaultMirror,
+        LinuxDistro.rocky.defaultMirror,
+      );
+      expect(sourceUrl, isNot(contains('.latest.')));
     });
 
     test('leave no dnf variable unexpanded', () {

@@ -19,13 +19,13 @@ import 'helpers/local_http.dart';
 /// is what these assert.
 ///
 /// The signed fixture is real, from the key that signs `shellbox-rootfs`. Its
-/// serial is 1, the same as the bundled asset's, which makes it useful twice:
-/// as something that verifies, and as something that must not displace an
-/// equally new bundled copy.
+/// serial is 1, never newer than the bundled asset, so it verifies cleanly and
+/// must not displace the bundled copy.
 void main() {
   late Uint8List signed;
   late Uint8List signature;
   late String bundledJson;
+  late int bundledSerial;
 
   setUpAll(() {
     // loadLocal reads the bundled asset through rootBundle, which needs one.
@@ -37,6 +37,7 @@ void main() {
       'test/fixtures/rootfs_manifest/signed.json.sig',
     ).readAsBytesSync();
     bundledJson = File('assets/rootfs_manifest.json').readAsStringSync();
+    bundledSerial = RootfsManifest.parse(bundledJson).serial;
   });
 
   late MemoryTtySettings settings;
@@ -240,7 +241,7 @@ void main() {
       final changed = await refresh(
         dio: fakeDio(body: signed, sig: signature),
       );
-      // Same serial as the bundled copy, so nothing is displaced...
+      // Older than the bundled copy (serial 1 < 5), so nothing is displaced...
       expect(changed, isFalse);
       // ...but it verified, so it is kept and counted.
       expect(base64Decode(settings.manifestCache), signed);
@@ -271,7 +272,7 @@ void main() {
   group('loadLocal', () {
     test('with no cache, the bundled copy is what is in force', () async {
       await RootfsManifestSource.loadLocal();
-      expect(LinuxDistros.current.serial, 1);
+      expect(LinuxDistros.current.serial, bundledSerial);
       expect(LinuxDistros.installable, isNotEmpty);
     });
 
@@ -285,24 +286,65 @@ void main() {
 
       // Fell back rather than carried on with it, and cleared it so the next
       // launch does not repeat the work.
-      expect(LinuxDistros.current.serial, 1);
+      expect(LinuxDistros.current.serial, bundledSerial);
       expect(settings.manifestCache, isEmpty);
     });
 
     test(
       'a cache no newer than the bundled copy does not displace it',
       () async {
-        // What happens after an app update ships a manifest as new as the last
-        // fetched one: the two are equal, and the bundled one stays. Believing
-        // the cache here would be harmless today and wrong in principle — an
-        // update must never move a device backwards.
+        // What happens after an app update ships a manifest at least as new as
+        // the last fetched one: the bundled copy stays. Believing the cache
+        // here would move a device backwards.
         settings.manifestCache = base64Encode(signed);
         settings.manifestCacheSig = base64Encode(signature);
 
         await RootfsManifestSource.loadLocal();
 
-        expect(LinuxDistros.current.serial, 1);
+        expect(LinuxDistros.current.serial, bundledSerial);
         // Still there: it verified, so there is no reason to throw it away.
+        expect(settings.manifestCache, isNotEmpty);
+      },
+    );
+
+    test(
+      'a cache with the same serial as the bundled copy does not displace it',
+      () async {
+        final signedMap =
+            json.decode(utf8.decode(signed)) as Map<String, dynamic>;
+        final signedAlpine =
+            ((signedMap['distros'] as Map<String, dynamic>)['alpine']
+                    as Map<String, dynamic>)['releases']
+                as List;
+        final cachedAlpineVersion =
+            (signedAlpine.first as Map<String, dynamic>)['version'] as String;
+        final equalBundled = json.decode(bundledJson) as Map<String, dynamic>;
+        equalBundled['serial'] = signedMap['serial'];
+        final equalAlpine =
+            ((equalBundled['distros'] as Map<String, dynamic>)['alpine']
+                    as Map<String, dynamic>)['releases']
+                as List;
+        (equalAlpine.first as Map<String, dynamic>)['version'] = '9.99.9';
+        final equalBundledJson = json.encode(equalBundled);
+        rootBundle.evict(LinuxDistros.bundledAsset);
+        addTearDown(() => rootBundle.evict(LinuxDistros.bundledAsset));
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMessageHandler('flutter/assets', (msg) async {
+          final key = utf8.decode(
+            msg!.buffer.asUint8List(msg.offsetInBytes, msg.lengthInBytes),
+          );
+          if (key != LinuxDistros.bundledAsset) return null;
+          return ByteData.sublistView(utf8.encode(equalBundledJson));
+        });
+        LinuxDistros.adopt(RootfsManifest.parse(equalBundledJson));
+        settings.manifestCache = base64Encode(signed);
+        settings.manifestCacheSig = base64Encode(signature);
+
+        await RootfsManifestSource.loadLocal();
+
+        expect(LinuxDistros.current.serial, signedMap['serial']);
+        expect(LinuxDistro.alpine.version, '9.99.9');
+        expect(LinuxDistro.alpine.version, isNot(cachedAlpineVersion));
         expect(settings.manifestCache, isNotEmpty);
       },
     );
@@ -314,7 +356,7 @@ void main() {
       settings.manifestCacheSig = 'nor this';
 
       await RootfsManifestSource.loadLocal();
-      expect(LinuxDistros.current.serial, 1);
+      expect(LinuxDistros.current.serial, bundledSerial);
     });
   });
 }
