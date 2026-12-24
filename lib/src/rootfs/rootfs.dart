@@ -145,11 +145,8 @@ abstract final class Rootfs {
   }
 
   /// Reads the installed systems again: one may have been upgraded from inside.
-  static Future<void> refresh() async {
-    final before = profiles;
-    await (isAndroid ? AndroidRootfs.scan() : IosRootfs.scan());
-    if (!listEquals(before, profiles)) changed.value++;
-  }
+  static Future<void> refresh() =>
+      isAndroid ? AndroidRootfs.scan() : IosRootfs.scan();
 
   /// Rewrites an installed system's mirror and resolver from the settings.
   ///

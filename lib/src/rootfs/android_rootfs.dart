@@ -4,11 +4,13 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:fl_lib/fl_lib.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:path_provider/path_provider.dart';
 import 'package:fl_tty/src/config.dart';
 import 'package:fl_tty/src/native.dart';
 import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/installed_profile.dart';
+import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
 import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
@@ -112,9 +114,11 @@ abstract final class AndroidRootfs {
       final profile = await readInstalledProfile(entry.path, id);
       if (profile != null) found.add(profile);
     }
+    final differs = !listEquals(_profiles, found);
     _profiles
       ..clear()
       ..addAll(found);
+    if (differs) Rootfs.changed.value++;
     // Every install, rename and removal ends here, and the file picker lists
     // the same directories as roots.
     FlTty.onSystemsChanged?.call();

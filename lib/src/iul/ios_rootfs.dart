@@ -8,12 +8,14 @@ import 'package:dio/dio.dart';
 import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart' show visibleForTesting;
 import 'package:fl_lib/fl_lib.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:path_provider/path_provider.dart';
 import 'package:path_provider_foundation/path_provider_foundation.dart';
 import 'package:fl_tty/src/config.dart';
 import 'package:fl_tty/src/iul/iul_native.dart' as iul;
 import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/installed_profile.dart';
+import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
 import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
@@ -144,7 +146,10 @@ abstract final class IosRootfs {
   /// The directory listing is the list. A subdirectory that does not look
   /// unpacked is skipped rather than repaired — half of an install is not a
   /// profile, and `install` deletes what it could not finish.
-  static Future<void> scan() => _mutate(_scan);
+  ///
+  /// Not a [_mutate]: it changes no tree, and [open] refuses during one. A
+  /// terminal closing scans, and the next may open at once.
+  static Future<void> scan() => _lifecycle.run(_scan);
 
   static Future<void> _scan() async {
     final container = _container;
@@ -172,9 +177,11 @@ abstract final class IosRootfs {
       final profile = await readInstalledProfile(entry.path, id);
       if (profile != null) found.add(profile);
     }
+    final differs = !listEquals(_profiles, found);
     _profiles
       ..clear()
       ..addAll(found);
+    if (differs) Rootfs.changed.value++;
     // Every install, rename and removal ends here, and the Files app lists
     // the same directories.
     FlTty.onSystemsChanged?.call();
