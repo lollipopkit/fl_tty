@@ -144,6 +144,13 @@ abstract final class Rootfs {
     await IosRootfs.prepare();
   }
 
+  /// Reads the installed systems again: one may have been upgraded from inside.
+  static Future<void> refresh() async {
+    final before = profiles;
+    await (isAndroid ? AndroidRootfs.scan() : IosRootfs.scan());
+    if (!listEquals(before, profiles)) changed.value++;
+  }
+
   /// Rewrites an installed system's mirror and resolver from the settings.
   ///
   /// Both platforms, for the reason [prepare] does both: each answers for

@@ -13,6 +13,7 @@ import 'package:path_provider_foundation/path_provider_foundation.dart';
 import 'package:fl_tty/src/config.dart';
 import 'package:fl_tty/src/iul/iul_native.dart' as iul;
 import 'package:fl_tty/src/rootfs/guest_path.dart';
+import 'package:fl_tty/src/rootfs/installed_profile.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
 import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
@@ -168,9 +169,8 @@ abstract final class IosRootfs {
       if (entry is! Directory) continue;
       final id = entry.path.split(Platform.pathSeparator).last;
       if (id.startsWith('.')) continue;
-      final marker = File(entry.path.joinPath(LinuxProfile.marker));
-      if (!await marker.exists()) continue;
-      found.add(LinuxProfile.decode(id, await marker.readAsString()));
+      final profile = await readInstalledProfile(entry.path, id);
+      if (profile != null) found.add(profile);
     }
     _profiles
       ..clear()
