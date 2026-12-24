@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:fl_tty/src/rootfs/guest_path.dart';
@@ -20,17 +22,22 @@ Future<LinuxProfile?> readInstalledProfile(String root, String id) async {
   return osRelease == null ? profile : upgradedProfile(profile, osRelease);
 }
 
+const _maxOsRelease = 64 << 10;
+
 /// The file is the guest's to write, so it is confined to the tree and capped.
 Future<String?> _readOsRelease(String root) async {
   for (final guest in const ['/etc/os-release', '/usr/lib/os-release']) {
     final path = await resolveWithinRoot(root, guest);
     if (path == null) continue;
     try {
-      final stat = await FileStat.stat(path);
-      if (stat.type != FileSystemEntityType.file || stat.size > 64 << 10) {
+      // A pipe would hold the read for ever.
+      if (await FileSystemEntity.type(path) != FileSystemEntityType.file) {
         continue;
       }
-      return await File(path).readAsString();
+      final bytes = BytesBuilder(copy: false);
+      await File(path).openRead(0, _maxOsRelease + 1).forEach(bytes.add);
+      if (bytes.length > _maxOsRelease) continue;
+      return utf8.decode(bytes.takeBytes(), allowMalformed: true);
     } on FileSystemException {
       continue;
     }
@@ -78,9 +85,7 @@ LinuxProfile upgradedProfile(LinuxProfile profile, String osRelease) {
   };
   if (!version.startsWith(RegExp(r'\d')) || branch.isEmpty) return profile;
 
-  if (branch == profile.branch) {
-    final order = compareRootfsVersions(version, profile.version);
-    if (order != null && order <= 0) return profile;
-  }
+  final order = compareRootfsVersions(version, profile.version);
+  if (order != null && order < 0) return profile;
   return profile.copyWith(version: version, branch: branch);
 }

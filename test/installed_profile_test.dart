@@ -69,6 +69,8 @@ void main() {
     for (final text in [rocky103, ubuntu26041, '', 'ID=rocky\n', '=\nVERSION_ID="\nID="rocky"']) {
       expect(upgradedProfile(rocky, text), rocky);
     }
+    final unnamed = of(LinuxDistro.rocky, '10.4', '');
+    expect(upgradedProfile(unnamed, rocky103), unnamed);
   });
 
   group('on disk', () {
@@ -102,6 +104,12 @@ void main() {
       Link('${dir.path}/root/etc/os-release').createSync('../../outside');
       expect(await read(), installed);
     }, skip: Platform.isWindows ? 'needs symbolic links' : null);
+
+    test('nor one too large to be one', () async {
+      mark();
+      File('${dir.path}/root/etc/os-release').writeAsStringSync('$rocky103#${'x' * (64 << 10)}');
+      expect(await read(), installed);
+    });
 
     test('without one, the marker stands', () async {
       mark();
