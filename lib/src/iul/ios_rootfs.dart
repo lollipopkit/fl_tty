@@ -1,9 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart' show visibleForTesting;
@@ -17,9 +17,9 @@ import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/installed_profile.dart';
 import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
+import 'package:fl_tty/src/rootfs/rootfs_install.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
 import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
-import 'package:fl_tty/src/rootfs/rootfs_unpack.dart';
 import 'package:fl_tty/src/rootfs/linux_distro.dart';
 import 'package:fl_tty/src/rootfs/rootfs_manifest.dart';
 
@@ -241,112 +241,59 @@ abstract final class IosRootfs {
 
     final id =
         into?.id ?? LinuxProfile.nextId(distro, _profiles.map((e) => e.id));
-    final root = container.joinPath(id);
-    // Read once, so that a setting changed mid-download cannot have the digest
-    // checked against one distribution and the repositories written for
-    // another.
-    final mirror = linuxMirror(distro);
-    // Read once for the same reason the mirror is: a release chosen while a
-    // refetched manifest replaced it underneath would have the digest checked
-    // against one file and the repositories written for another.
+    // Read once: a release chosen while a refetched manifest replaced it
+    // underneath would have the digest checked against one file and the
+    // repositories written for another.
     final chosen = release ?? distro.preferred;
-
-    final dir = Directory(root);
-    // Reinstalling in place deletes the tree, so the engine has to let go of
-    // what it mounted from it first. Only delete if detach succeeded;
-    // EBUSY means a session still holds the mount and deleting underneath
-    // it parks the engine.
-    if (into != null) {
-      if (openSessions(id) > 0) {
-        throw StateError('The Linux system is still in use');
-      }
-      final err = detach(id);
-      if (err == _ebusy) {
-        throw StateError('The Linux system is still in use');
-      }
-      if (err < 0 && err != alreadyBooted) {
-        // Non-busy detach errors still block safe deletion; rethrow as StateError
-        // so caller sees a consistent message rather than a partial delete.
-        throw StateError(
-          '${libL10n.fail}: ${libL10n.close} (${libL10n.system}: $err)',
-        );
-      }
+    // Now rather than after the download: none can open meanwhile ([_mutate]).
+    if (into != null && openSessions(id) > 0) {
+      throw StateError('The Linux system is still in use');
     }
-    // A userland is complete or absent; there is no repairing half of one.
-    await RootfsTrees.remove(dir);
-    await _deleteDevStore(id);
-    await dir.create(recursive: true);
+    final profile = LinuxProfile(
+      id: id,
+      distro: distro,
+      version: chosen.version,
+      branch: chosen.branch,
+      label: label ?? into?.label ?? distro.label,
+    );
+    await installRootfs(
+      container: container,
+      profile: profile,
+      release: chosen,
+      mirror: linuxMirror(distro),
+      replacing: into != null,
+      seed: (root) async {
+        await seedBashCompletion(root);
+        await seedHostsAndHostname(root);
+      },
+      beforeSwap: () async {
+        if (into != null) {
+          _detachForReplacing(id);
+        } else {
+          // What a build that unpacked in place did not finish: never listed,
+          // and in the way.
+          // TODO: remove once no install can still have one.
+          await RootfsTrees.remove(Directory(container.joinPath(id)));
+        }
+        await _deleteDevStore(id);
+      },
+      onProgress: onProgress,
+      cancel: cancel,
+    );
+    await _scan();
+    return profile;
+  }
 
-    final archivePath = root.joinPath('rootfs.tar.gz');
-    try {
-      final dio = Dio(
-        BaseOptions(
-          connectTimeout: const Duration(seconds: 30),
-          receiveTimeout: const Duration(minutes: 10),
-        ),
+  /// Has the engine let go of what it mounted from [id]'s tree, which is about
+  /// to go. With a session still holding the mount, taking the tree from under
+  /// it parks the engine.
+  static void _detachForReplacing(String id) {
+    final err = detach(id);
+    if (err == _ebusy) throw StateError('The Linux system is still in use');
+    if (err < 0 && err != alreadyBooted) {
+      throw StateError(
+        '${libL10n.fail}: ${libL10n.close} (${libL10n.system}: $err)',
       );
-      await dio.download(
-        chosen.source.urlOn(mirror, distro.defaultMirror),
-        archivePath,
-        cancelToken: cancel,
-        // The download is most of the wait, so it owns most of the bar; the
-        // unpacking gets the last tenth.
-        onReceiveProgress: (got, total) =>
-            onProgress?.call(total > 0 ? (got / total) * 0.9 : null),
-      );
-
-      final file = File(archivePath);
-      final digest = (await sha256.bind(file.openRead()).first).toString();
-      if (digest != chosen.source.sha256) {
-        throw StateError(
-          'The system did not match its digest and was discarded. '
-          'Expected ${chosen.source.sha256}, got $digest.',
-        );
-      }
-
-      await RootfsUnpack.extract(
-        file,
-        dir,
-        source: chosen.source,
-        onProgress: onProgress,
-      );
-      // Without these `apk` reaches nothing: the guest's sockets work and an
-      // address literal is fetched fine, but there is no resolver, so every
-      // mirror is a "temporary error" and every package is missing.
-      // Measured on a device by `integration_test/ios_load_test.dart`.
-      await seedResolvConf(root, nameservers: linuxNameservers());
-      await seedRepositories(
-        root,
-        distro: distro,
-        release: chosen,
-        mirror: mirror,
-      );
-      await seedChsh(root, force: true);
-      await seedBashCompletion(root);
-      await seedHostsAndHostname(root);
-      // Last, for the reason Android's marker is last: it is the record that
-      // this finished, so anything that threw above must not leave one.
-      final profile = LinuxProfile(
-        id: id,
-        distro: distro,
-        version: chosen.version,
-        branch: chosen.branch,
-        label: label ?? into?.label ?? distro.label,
-      );
-      await writeGuestTextFile(
-        await rootfsFileForWrite(root, '/${LinuxProfile.marker}'),
-        profile.encode(),
-      );
-      await _scan();
-      return profile;
-    } catch (_) {
-      // Nothing half-installed is left to be mistaken for a working one.
-      await RootfsTrees.remove(dir);
-      await _scan();
-      rethrow;
-    } finally {
-      final leftover = File(archivePath);
-      if (await leftover.exists()) await leftover.delete();
     }
   }
 
@@ -525,6 +472,7 @@ abstract final class IosRootfs {
       'linux-dev',
     );
     await _mutate(() async {
+      unawaited((await RootfsTrees.sweep(_container!)).deleted);
       await _scan();
       for (final profile in _profiles) {
         final root = rootOf(profile.id);
