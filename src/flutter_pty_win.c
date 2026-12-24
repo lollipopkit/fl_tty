@@ -298,6 +298,16 @@ static LPWSTR build_working_directory(char *working_directory)
 /// that is slow to draw.
 #define OUTPUT_WINDOW 32
 
+typedef struct PendingWrite
+{
+    struct PendingWrite *next;
+
+    DWORD length;
+
+    char data[];
+
+} PendingWrite;
+
 /// Shared by the threads below and the Dart object: each holds it once, and the
 /// last to let go frees it (`release`).
 typedef struct PtyHandle
@@ -311,8 +321,18 @@ typedef struct PtyHandle
     /// NULL once the process has exited.
     HPCON hPty;
 
-    /// Held while `hPty` is used or taken away.
+    /// Held while `hPty` is used or taken away, and for what is to be written.
     CRITICAL_SECTION lock;
+
+    /// More to write, or `closed`.
+    CONDITION_VARIABLE written;
+
+    PendingWrite *first;
+
+    PendingWrite *last;
+
+    /// The Dart object has let go: nothing more is written.
+    BOOL closed;
 
     DWORD dwProcessId;
 
@@ -342,6 +362,12 @@ static void release(PtyHandle *handle)
     CloseHandle(handle->outputReadSide);
     CloseHandle(handle->process);
     CloseHandle(handle->window);
+    while (handle->first != NULL)
+    {
+        PendingWrite *next = handle->first->next;
+        free(handle->first);
+        handle->first = next;
+    }
     DeleteCriticalSection(&handle->lock);
     free(handle);
 }
@@ -381,13 +407,61 @@ static DWORD WINAPI read_loop(LPVOID arg)
         result.value.as_typed_data.length = readlen;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
-        Dart_PostCObject_DL(handle->stdout_port, &result);
+        if (!Dart_PostCObject_DL(handle->stdout_port, &result))
+        {
+            // Its isolate is gone, and would never say it took this.
+            drain(handle);
+        }
     }
 
     // End of output, after the last chunk on the same port: see the Unix one.
     Dart_CObject end;
     end.type = Dart_CObject_kNull;
     Dart_PostCObject_DL(handle->stdout_port, &end);
+
+    release(handle);
+    return 0;
+}
+
+/// Writes what is queued, in order. The console may not take it before its
+/// output is read, so never the thread that reads that: the Dart one.
+static DWORD WINAPI write_loop(LPVOID arg)
+{
+    PtyHandle *handle = (PtyHandle *)arg;
+
+    while (1)
+    {
+        EnterCriticalSection(&handle->lock);
+        while (handle->first == NULL && !handle->closed)
+        {
+            SleepConditionVariableCS(&handle->written, &handle->lock, INFINITE);
+        }
+        if (handle->closed)
+        {
+            LeaveCriticalSection(&handle->lock);
+            break;
+        }
+        PendingWrite *next = handle->first;
+        handle->first = next->next;
+        if (handle->first == NULL)
+        {
+            handle->last = NULL;
+        }
+        LeaveCriticalSection(&handle->lock);
+
+        DWORD done = 0;
+        while (done < next->length)
+        {
+            DWORD n = 0;
+            // Fails once the console is closed: nobody is left to read it.
+            if (!WriteFile(handle->inputWriteSide, next->data + done, next->length - done, &n, NULL))
+            {
+                break;
+            }
+            done += n;
+        }
+        free(next);
+    }
 
     release(handle);
     return 0;
@@ -613,6 +687,7 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     pty->stdout_port = options->stdout_port;
     pty->exit_port = options->exit_port;
     InitializeCriticalSection(&pty->lock);
+    InitializeConditionVariable(&pty->written);
 
     if (!start_thread(pty, wait_exit_thread))
     {
@@ -630,6 +705,14 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
         CloseHandle(pty->outputReadSide);
         pty->outputReadSide = NULL;
         release(pty);
+        return NULL;
+    }
+
+    if (!start_thread(pty, write_loop))
+    {
+        error_message = "Failed to start a thread";
+        TerminateProcess(processInfo.hProcess, 1);
+        pty_close(pty);
         return NULL;
     }
 
@@ -701,13 +784,32 @@ fail:
 
 FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
 {
-    DWORD bytesWritten;
+    if (length <= 0)
+    {
+        return;
+    }
 
-    WriteFile(handle->inputWriteSide, buffer, length, &bytesWritten, NULL);
+    PendingWrite *next = malloc(sizeof(PendingWrite) + length);
+    if (next == NULL)
+    {
+        return;
+    }
+    next->next = NULL;
+    next->length = (DWORD)length;
+    memcpy(next->data, buffer, length);
 
-    FlushFileBuffers(handle->inputWriteSide);
-
-    return;
+    EnterCriticalSection(&handle->lock);
+    if (handle->last == NULL)
+    {
+        handle->first = next;
+    }
+    else
+    {
+        handle->last->next = next;
+    }
+    handle->last = next;
+    WakeAllConditionVariable(&handle->written);
+    LeaveCriticalSection(&handle->lock);
 }
 
 FFI_PLUGIN_EXPORT void pty_ack_read(PtyHandle *handle)
@@ -717,6 +819,10 @@ FFI_PLUGIN_EXPORT void pty_ack_read(PtyHandle *handle)
 
 FFI_PLUGIN_EXPORT void pty_close(PtyHandle *handle)
 {
+    EnterCriticalSection(&handle->lock);
+    handle->closed = TRUE;
+    WakeAllConditionVariable(&handle->written);
+    LeaveCriticalSection(&handle->lock);
     drain(handle);
     release(handle);
 }

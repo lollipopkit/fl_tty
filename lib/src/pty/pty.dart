@@ -21,7 +21,16 @@ void _ensureInitialized() {
 /// Pty represents a process running in a pseudo-terminal.
 ///
 /// To create a Pty, use [Pty.start].
-class Pty {
+class Pty implements Finalizable {
+  /// Lets go of a terminal whose isolate ends before it does (a hot restart, an
+  /// Android engine torn down): nobody is left to read it, and what runs in it
+  /// would wait for ever.
+  static final _finalizer = NativeFinalizer(
+    Native.addressOf<NativeFunction<Void Function(Pointer<native.PtyHandle>)>>(
+      native.pty_close,
+    ).cast(),
+  );
+
   final String executable;
 
   final List<String> arguments;
@@ -99,6 +108,7 @@ class Pty {
         throw StateError('Failed to create PTY: ${_getPtyError()}');
       }
 
+      _finalizer.attach(this, _handle.cast(), detach: this);
       pid = native.pty_getpid(_handle);
       _output;
       _exitPort.first.then(_onExitCode);
@@ -169,6 +179,7 @@ class Pty {
   void _release() {
     if (_released || !_outputEnded || !_exitCodeCompleter.isCompleted) return;
     _released = true;
+    _finalizer.detach(this);
     native.pty_close(_handle);
   }
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:fl_tty/fl_tty.dart';
@@ -47,27 +48,43 @@ void main() {
       '/bin/sh',
       arguments: [
         '-c',
-        r'stty -opost; i=0; while [ $i -lt 400 ]; do printf %01024d $i; i=$((i+1)); echo $i > "$0"; done',
+        r'stty -opost; i=0; while [ $i -lt 4000 ]; do printf %01024d $i; i=$((i+1)); echo $i > "$0"; done',
         progress.path,
       ],
     );
     var received = 0;
     final done = Completer<void>();
-    final listening = pty.output.listen((chunk) => received += chunk.length, onDone: done.complete);
-    while (received == 0) {
-      await Future<void>.delayed(const Duration(milliseconds: 5));
-    }
-    listening.pause();
+    late final StreamSubscription<Uint8List> listening;
+    listening = pty.output.listen((chunk) {
+      // At the first of it: far from the end, however fast it is written.
+      if (received == 0) listening.pause();
+      received += chunk.length;
+    }, onDone: done.complete);
     await Future<void>.delayed(const Duration(milliseconds: 500));
     final reached = int.parse(progress.readAsStringSync());
-    expect(reached, lessThan(400));
+    expect(reached, lessThan(4000));
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(int.parse(progress.readAsStringSync()), reached);
 
     listening.resume();
     await done.future;
-    expect(received, 400 * 1024);
+    expect(received, 4000 * 1024);
     expect(await pty.exitCode, 0);
+  }, skip: Platform.isWindows);
+
+  test('a program goes on when the isolate that read it is gone', () async {
+    final dir = await Directory.systemTemp.createTemp('fl-tty-pty-');
+    addTearDown(() => dir.delete(recursive: true));
+    final ended = File('${dir.path}/ended');
+    final isolate = await Isolate.spawn(_startAndPause, ended.path);
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(ended.existsSync(), isFalse);
+
+    isolate.kill(priority: Isolate.immediate);
+    for (var i = 0; i < 100 && !ended.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(ended.existsSync(), isTrue);
   }, skip: Platform.isWindows);
 
   test('writing to a program that does not read holds nothing up', () async {
@@ -89,4 +106,13 @@ void main() {
     await done.future;
     expect(said.toString(), contains('200000'));
   }, skip: Platform.isWindows);
+}
+
+/// Writes more than a terminal holds, then [ended], to a listener that never
+/// asks for more.
+void _startAndPause(String ended) {
+  Pty.start(
+    '/bin/sh',
+    arguments: ['-c', r'head -c 2000000 /dev/zero | tr "\0" x; : > "$0"', ended],
+  ).output.listen((_) {}).pause();
 }

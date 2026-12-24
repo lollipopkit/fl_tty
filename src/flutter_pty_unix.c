@@ -123,12 +123,11 @@ static void *read_loop(void *arg)
         handle->window--;
         pthread_mutex_unlock(&handle->mutex);
 
-        ssize_t n = read(handle->ptm, buffer, sizeof(buffer));
-
-        if (n < 0 && errno == EINTR)
+        ssize_t n;
+        do
         {
-            continue;
-        }
+            n = read(handle->ptm, buffer, sizeof(buffer));
+        } while (n < 0 && errno == EINTR);
 
         // Every copy of the other end closed: end of file, or EIO on Linux.
         if (n <= 0)
@@ -142,7 +141,15 @@ static void *read_loop(void *arg)
         result.value.as_typed_data.length = n;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
-        Dart_PostCObject_DL(handle->stdout_port, &result);
+        if (!Dart_PostCObject_DL(handle->stdout_port, &result))
+        {
+            // Its isolate is gone, and would never say it took this. Read on: a
+            // program whose terminal is full waits for ever.
+            pthread_mutex_lock(&handle->mutex);
+            handle->closed = true;
+            pthread_cond_broadcast(&handle->changed);
+            pthread_mutex_unlock(&handle->mutex);
+        }
     }
 
     // End of output, posted after the last chunk on the same port so that it
