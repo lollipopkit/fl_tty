@@ -127,8 +127,15 @@ external Dart_UpdateExternalSize_Type Dart_UpdateExternalSize_DL;
 external Dart_UpdateFinalizableExternalSize_Type
 Dart_UpdateFinalizableExternalSize_DL;
 
+/// One chunk of output was taken: another may be read. Only so many are sent
+/// ahead of this.
 @ffi.Native<ffi.Void Function(ffi.Pointer<PtyHandle>)>()
 external void pty_ack_read(ffi.Pointer<PtyHandle> handle);
+
+/// Lets go of the terminal, after which `handle` is not to be used. It is closed
+/// once its output has ended and its process has exited.
+@ffi.Native<ffi.Void Function(ffi.Pointer<PtyHandle>)>()
+external void pty_close(ffi.Pointer<PtyHandle> handle);
 
 @ffi.Native<ffi.Pointer<PtyHandle> Function(ffi.Pointer<PtyOptions>)>()
 external ffi.Pointer<PtyHandle> pty_create(ffi.Pointer<PtyOptions> options);
@@ -568,9 +575,6 @@ final class PtyOptions extends ffi.Struct {
   @Dart_Port()
   external int exit_port;
 
-  @ffi.Bool()
-  external bool ackRead;
-
   static ffi.Pointer<PtyOptions> $allocate(
     ffi.Allocator $allocator, {
     required int rows,
@@ -581,7 +585,6 @@ final class PtyOptions extends ffi.Struct {
     required ffi.Pointer<ffi.Char> working_directory,
     required int stdout_port,
     required int exit_port,
-    required bool ackRead,
   }) => $allocator<PtyOptions>()
     ..ref.rows = rows
     ..ref.cols = cols
@@ -590,8 +593,7 @@ final class PtyOptions extends ffi.Struct {
     ..ref.environment = environment
     ..ref.working_directory = working_directory
     ..ref.stdout_port = stdout_port
-    ..ref.exit_port = exit_port
-    ..ref.ackRead = ackRead;
+    ..ref.exit_port = exit_port;
 }
 
 final class UnnamedStruct extends ffi.Struct {

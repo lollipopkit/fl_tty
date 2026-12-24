@@ -31,8 +31,6 @@ typedef struct PtyOptions
 
     Dart_Port exit_port;
 
-    bool ackRead;
-
 } PtyOptions;
 
 typedef struct PtyHandle PtyHandle;
@@ -41,7 +39,13 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options);
 
 FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length);
 
+// One chunk of output was taken: another may be read. Only so many are sent
+// ahead of this.
 FFI_PLUGIN_EXPORT void pty_ack_read(PtyHandle *handle);
+
+// Lets go of the terminal, after which `handle` is not to be used. It is closed
+// once its output has ended and its process has exited.
+FFI_PLUGIN_EXPORT void pty_close(PtyHandle *handle);
 
 FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols);
 

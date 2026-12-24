@@ -25,6 +25,7 @@ pid_t pty_forkpty(
 
     if (grantpt(ptm) || unlockpt(ptm))
     {
+        close(ptm);
         return -1;
     }
 
@@ -32,12 +33,14 @@ pid_t pty_forkpty(
 
     if ((devname = ptsname(ptm)) == NULL)
     {
+        close(ptm);
         return -1;
     }
 
     int pts = open(devname, O_RDWR | O_NOCTTY);
     if (pts < 0)
     {
+        close(ptm);
         return -1;
     }
 
@@ -55,6 +58,8 @@ pid_t pty_forkpty(
 
     if (pid < 0)
     {
+        close(pts);
+        close(ptm);
         return -1;
     }
 
