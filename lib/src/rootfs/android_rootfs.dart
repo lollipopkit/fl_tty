@@ -10,6 +10,7 @@ import 'package:fl_tty/src/native.dart';
 import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
+import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
 import 'package:fl_tty/src/rootfs/rootfs_unpack.dart';
 import 'package:fl_tty/src/rootfs/linux_distro.dart';
 import 'package:fl_tty/src/rootfs/rootfs_manifest.dart';
@@ -165,6 +166,7 @@ abstract final class AndroidRootfs {
       }
     }
     await _lifecycle.run(() async {
+      unawaited((await RootfsTrees.sweep(_container!)).deleted);
       await _scan();
       for (final profile in _profiles) {
         final root = rootOf(profile.id);
@@ -225,10 +227,7 @@ abstract final class AndroidRootfs {
     if ((_activeProfiles[id] ?? 0) > 0) {
       throw StateError('The Linux system is still in use');
     }
-    final root = container.joinPath(id);
-    final stagingRoot = container.joinPath(
-      '.$id.install-${ShortId.generate()}',
-    );
+    final stagingRoot = RootfsTrees.stagingPath(container, id);
     final mirror = linuxMirror(distro);
     // Read once, for the reason the mirror is.
     final chosen = release ?? distro.preferred;
@@ -237,7 +236,6 @@ abstract final class AndroidRootfs {
     // Build the replacement beside the live tree. A cancelled download,
     // digest mismatch, or extraction failure must leave the last good system
     // untouched.
-    if (await dir.exists()) await dir.delete(recursive: true);
     await dir.create(recursive: true);
 
     final archive = stagingRoot.joinPath('rootfs.tar.gz');
@@ -302,50 +300,21 @@ abstract final class AndroidRootfs {
         stagingRoot,
         '/${LinuxProfile.marker}',
       )).writeAsString(profile.encode());
-      await _commitInstall(stagingRoot, root, replacing: into != null);
+      await RootfsTrees.commit(
+        container,
+        id,
+        stagingRoot,
+        replacing: into != null,
+      );
       await _scan();
       return profile;
     } catch (_) {
       // Nothing half-installed is left to be mistaken for a working one.
-      if (await dir.exists()) await dir.delete(recursive: true);
+      await RootfsTrees.remove(dir);
       rethrow;
     } finally {
       final leftover = File(archive);
       if (await leftover.exists()) await leftover.delete();
-    }
-  }
-
-  static Future<void> _commitInstall(
-    String stagingRoot,
-    String root, {
-    required bool replacing,
-  }) async {
-    final rootType = await FileSystemEntity.type(root, followLinks: false);
-    if (replacing && rootType != FileSystemEntityType.directory) {
-      throw StateError('The Linux system changed while it was being replaced');
-    }
-    if (!replacing && rootType != FileSystemEntityType.notFound) {
-      throw StateError('The Linux system destination already exists');
-    }
-
-    final previous = '$root.previous-${ShortId.generate()}';
-    var movedPrevious = false;
-    if (rootType == FileSystemEntityType.directory) {
-      await Directory(root).rename(previous);
-      movedPrevious = true;
-    }
-    try {
-      await Directory(stagingRoot).rename(root);
-    } catch (_) {
-      if (movedPrevious) await Directory(previous).rename(root);
-      rethrow;
-    }
-    if (movedPrevious) {
-      try {
-        await Directory(previous).delete(recursive: true);
-      } catch (e, s) {
-        Loggers.app.warning('Could not remove previous Linux system', e, s);
-      }
     }
   }
 
@@ -444,9 +413,9 @@ abstract final class AndroidRootfs {
     if ((_activeProfiles[id] ?? 0) > 0) {
       throw StateError('The Linux system is still in use');
     }
-    final root = rootOf(id);
-    if (root == null) return;
-    if (await FileSystemEntity.type(root, followLinks: false) !=
+    final container = _container;
+    if (container == null) return;
+    if (await FileSystemEntity.type(container.joinPath(id), followLinks: false) !=
         FileSystemEntityType.directory) {
       throw StateError('The Linux system directory is no longer available');
     }
@@ -454,9 +423,11 @@ abstract final class AndroidRootfs {
     // concurrent applyNetSettings that is mid-iteration skips this profile
     // and does not recreate its repository file after the tree was removed.
     _profiles.removeWhere((e) => e.id == id);
-    final dir = Directory(root);
-    if (await dir.exists()) await dir.delete(recursive: true);
-    await _scan();
+    try {
+      await RootfsTrees.discard(container, id);
+    } finally {
+      await _scan();
+    }
   }
 
   /// The command that enters the rootfs, or null when it cannot be entered.
