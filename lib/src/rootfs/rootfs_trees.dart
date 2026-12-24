@@ -119,7 +119,9 @@ abstract final class RootfsTrees {
             FileSystemEntityType.notFound) {
           await entry.rename(root);
         } else {
-          doomed.add(entry);
+          // Renamed before it is deleted: half of it, met by the next sweep
+          // with [root] gone, would be put back as the system.
+          doomed.add(await _toTrash(container, entry));
         }
       } else if (at > 0 &&
           !await File(entry.path.joinPath(LinuxProfile.marker)).exists()) {

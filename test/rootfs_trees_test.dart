@@ -97,6 +97,15 @@ void main() {
     expect(versionOf('rocky'), '10.2');
   });
 
+  test('a replaced system stops being one before it is deleted', () async {
+    system('rocky', version: 'new');
+    system('.rocky.previous-a', version: 'old');
+    final swept = await RootfsTrees.sweep(container.path);
+    expect(names().where((e) => e.contains('.previous-')), isEmpty);
+    await swept.deleted;
+    expect(names(), ['rocky']);
+  });
+
   test('a sweep without a container does nothing', () async {
     await (await RootfsTrees.sweep('${container.path}/none')).deleted;
   });
