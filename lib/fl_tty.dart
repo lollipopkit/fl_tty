@@ -15,6 +15,7 @@ export 'src/iul/iul_shell.dart';
 export 'src/pty/pty.dart';
 export 'src/rootfs/android_rootfs.dart';
 export 'src/rootfs/guest_path.dart';
+export 'src/rootfs/installed_profile.dart';
 export 'src/rootfs/linux_distro.dart';
 export 'src/rootfs/linux_distros.dart';
 export 'src/rootfs/linux_seed.dart';

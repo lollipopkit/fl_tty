@@ -144,6 +144,18 @@ abstract final class Rootfs {
     await IosRootfs.prepare();
   }
 
+  /// Reads the installed systems again: one may have been upgraded from inside.
+  ///
+  /// Never throws: a container that cannot be read leaves the list as it was,
+  /// and nothing that asks for this in passing has more to do about it.
+  static Future<void> refresh() async {
+    try {
+      await (isAndroid ? AndroidRootfs.scan() : IosRootfs.scan());
+    } catch (e, s) {
+      Loggers.app.warning('Could not read the Linux systems again', e, s);
+    }
+  }
+
   /// Rewrites an installed system's mirror and resolver from the settings.
   ///
   /// Both platforms, for the reason [prepare] does both: each answers for

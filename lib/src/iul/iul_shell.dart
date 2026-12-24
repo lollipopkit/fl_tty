@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:fl_lib/fl_lib.dart';
 
 import 'package:fl_tty/src/iul/ios_rootfs.dart';
+import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
 import 'package:fl_tty/src/exec/shell_backend.dart';
 
@@ -96,7 +97,14 @@ class IulShellBackend implements ShellBackend {
     );
     if (id < 0) throw StateError('The Linux guest refused a session ($id)');
 
-    final session = _IulSession(id, onClosed: (s) => _sessions.remove(s));
+    final session = _IulSession(
+      id,
+      onClosed: (s) {
+        _sessions.remove(s);
+        // What someone at a shell may have done is upgrade the system.
+        if (command == null) unawaited(Rootfs.refresh());
+      },
+    );
     _sessions.add(session);
     return session;
   }

@@ -7,6 +7,7 @@ import 'package:fl_tty/src/config.dart';
 import 'package:fl_tty/src/exec/local_shell_spec.dart';
 import 'package:fl_tty/src/pty/pty.dart';
 import 'package:fl_tty/src/rootfs/android_rootfs.dart';
+import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/exec/shell_backend.dart';
 
 /// [ShellBackend] on the machine the app is running on.
@@ -187,7 +188,11 @@ class LocalShellBackend implements ShellBackend {
           width: width,
           height: height,
           environment: environment,
-          onDone: guest.release,
+          onDone: () {
+            guest.release();
+            // What someone at a shell may have done is upgrade the system.
+            unawaited(Rootfs.refresh());
+          },
         );
         _activeShellPath = guest.executable;
         return session;
