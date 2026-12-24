@@ -15,6 +15,7 @@ import 'package:fl_tty/src/iul/iul_native.dart' as iul;
 import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
+import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
 import 'package:fl_tty/src/rootfs/rootfs_unpack.dart';
 import 'package:fl_tty/src/rootfs/linux_distro.dart';
 import 'package:fl_tty/src/rootfs/rootfs_manifest.dart';
@@ -265,7 +266,7 @@ abstract final class IosRootfs {
       }
     }
     // A userland is complete or absent; there is no repairing half of one.
-    if (await dir.exists()) await dir.delete(recursive: true);
+    await RootfsTrees.remove(dir);
     await _deleteDevStore(id);
     await dir.create(recursive: true);
 
@@ -333,7 +334,7 @@ abstract final class IosRootfs {
       return profile;
     } catch (_) {
       // Nothing half-installed is left to be mistaken for a working one.
-      if (await dir.exists()) await dir.delete(recursive: true);
+      await RootfsTrees.remove(dir);
       await _scan();
       rethrow;
     } finally {
@@ -474,7 +475,7 @@ abstract final class IosRootfs {
     // recreate its repository file after the tree was removed.
     _profiles.removeWhere((e) => e.id == id);
     final dir = Directory(root);
-    if (await dir.exists()) await dir.delete(recursive: true);
+    await RootfsTrees.remove(dir);
     await _deleteDevStore(id);
     await _scan();
   }
