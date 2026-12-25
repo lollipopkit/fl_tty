@@ -43,8 +43,11 @@ typedef struct PtyHandle
 
     pthread_mutex_t mutex;
 
-    /// Something below has changed.
-    pthread_cond_t changed;
+    /// `window` opened, or `closed`.
+    pthread_cond_t read_cond;
+
+    /// Something was queued to write, or `closed`.
+    pthread_cond_t write_cond;
 
     int users;
 
@@ -84,7 +87,8 @@ static void release(PtyHandle *handle)
         free(handle->first);
         handle->first = next;
     }
-    pthread_cond_destroy(&handle->changed);
+    pthread_cond_destroy(&handle->read_cond);
+    pthread_cond_destroy(&handle->write_cond);
     pthread_mutex_destroy(&handle->mutex);
     free(handle);
 }
@@ -118,9 +122,12 @@ static void *read_loop(void *arg)
         pthread_mutex_lock(&handle->mutex);
         while (handle->window == 0 && !handle->closed)
         {
-            pthread_cond_wait(&handle->changed, &handle->mutex);
+            pthread_cond_wait(&handle->read_cond, &handle->mutex);
         }
-        handle->window--;
+        if (!handle->closed)
+        {
+            handle->window--;
+        }
         pthread_mutex_unlock(&handle->mutex);
 
         ssize_t n;
@@ -147,7 +154,8 @@ static void *read_loop(void *arg)
             // program whose terminal is full waits for ever.
             pthread_mutex_lock(&handle->mutex);
             handle->closed = true;
-            pthread_cond_broadcast(&handle->changed);
+            pthread_cond_broadcast(&handle->read_cond);
+            pthread_cond_broadcast(&handle->write_cond);
             pthread_mutex_unlock(&handle->mutex);
         }
     }
@@ -175,7 +183,7 @@ static void *write_loop(void *arg)
         pthread_mutex_lock(&handle->mutex);
         while (handle->first == NULL && !handle->closed)
         {
-            pthread_cond_wait(&handle->changed, &handle->mutex);
+            pthread_cond_wait(&handle->write_cond, &handle->mutex);
         }
         if (handle->closed)
         {
@@ -199,7 +207,7 @@ static void *write_loop(void *arg)
                 continue;
             }
             // Nobody is left to read it.
-            if (n < 0)
+            if (n <= 0)
             {
                 break;
             }
@@ -279,6 +287,16 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     }
 
     PtyHandle *handle = calloc(1, sizeof(PtyHandle));
+    if (handle == NULL)
+    {
+        error_message = "Failed to allocate pty handle";
+        close(ptm);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        {
+        }
+        return NULL;
+    }
 
     handle->ptm = ptm;
     handle->pid = pid;
@@ -287,9 +305,21 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     handle->stdout_port = options->stdout_port;
     handle->exit_port = options->exit_port;
     pthread_mutex_init(&handle->mutex, NULL);
-    pthread_cond_init(&handle->changed, NULL);
+    pthread_cond_init(&handle->read_cond, NULL);
+    pthread_cond_init(&handle->write_cond, NULL);
 
-    if (!start_thread(handle, wait_exit_thread) || !start_thread(handle, read_loop) || !start_thread(handle, write_loop))
+    if (!start_thread(handle, wait_exit_thread))
+    {
+        error_message = "Failed to start a thread";
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        {
+        }
+        pty_close(handle);
+        return NULL;
+    }
+
+    if (!start_thread(handle, read_loop) || !start_thread(handle, write_loop))
     {
         error_message = "Failed to start a thread";
         kill(pid, SIGKILL);
@@ -317,6 +347,13 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
     memcpy(next->data, buffer, length);
 
     pthread_mutex_lock(&handle->mutex);
+    if (handle->closed)
+    {
+        pthread_mutex_unlock(&handle->mutex);
+        free(next);
+        return;
+    }
+    bool was_empty = handle->first == NULL;
     if (handle->last == NULL)
     {
         handle->first = next;
@@ -326,15 +363,20 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
         handle->last->next = next;
     }
     handle->last = next;
-    pthread_cond_broadcast(&handle->changed);
+    if (was_empty)
+    {
+        pthread_cond_signal(&handle->write_cond);
+    }
     pthread_mutex_unlock(&handle->mutex);
 }
 
 FFI_PLUGIN_EXPORT void pty_ack_read(PtyHandle *handle)
 {
     pthread_mutex_lock(&handle->mutex);
-    handle->window++;
-    pthread_cond_broadcast(&handle->changed);
+    if (handle->window++ == 0)
+    {
+        pthread_cond_signal(&handle->read_cond);
+    }
     pthread_mutex_unlock(&handle->mutex);
 }
 
@@ -342,7 +384,8 @@ FFI_PLUGIN_EXPORT void pty_close(PtyHandle *handle)
 {
     pthread_mutex_lock(&handle->mutex);
     handle->closed = true;
-    pthread_cond_broadcast(&handle->changed);
+    pthread_cond_broadcast(&handle->read_cond);
+    pthread_cond_broadcast(&handle->write_cond);
     pthread_mutex_unlock(&handle->mutex);
 
     release(handle);

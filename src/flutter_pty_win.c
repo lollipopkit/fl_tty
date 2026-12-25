@@ -359,7 +359,10 @@ static void release(PtyHandle *handle)
     }
 
     CloseHandle(handle->inputWriteSide);
-    CloseHandle(handle->outputReadSide);
+    if (handle->outputReadSide != NULL)
+    {
+        CloseHandle(handle->outputReadSide);
+    }
     CloseHandle(handle->process);
     CloseHandle(handle->window);
     while (handle->first != NULL)
@@ -454,7 +457,7 @@ static DWORD WINAPI write_loop(LPVOID arg)
         {
             DWORD n = 0;
             // Fails once the console is closed: nobody is left to read it.
-            if (!WriteFile(handle->inputWriteSide, next->data + done, next->length - done, &n, NULL))
+            if (!WriteFile(handle->inputWriteSide, next->data + done, next->length - done, &n, NULL) || n == 0)
             {
                 break;
             }
@@ -799,6 +802,12 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
     memcpy(next->data, buffer, length);
 
     EnterCriticalSection(&handle->lock);
+    if (handle->closed)
+    {
+        LeaveCriticalSection(&handle->lock);
+        free(next);
+        return;
+    }
     if (handle->last == NULL)
     {
         handle->first = next;
@@ -808,7 +817,7 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
         handle->last->next = next;
     }
     handle->last = next;
-    WakeAllConditionVariable(&handle->written);
+    WakeConditionVariable(&handle->written);
     LeaveCriticalSection(&handle->lock);
 }
 

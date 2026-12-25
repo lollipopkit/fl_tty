@@ -48,7 +48,7 @@ void main() {
       '/bin/sh',
       arguments: [
         '-c',
-        r'stty -opost; i=0; while [ $i -lt 4000 ]; do printf %01024d $i; i=$((i+1)); echo $i > "$0"; done',
+        r'stty -opost; i=0; while [ $i -lt 4000 ]; do printf %01024d $i; i=$((i+1)); echo $i > "$0.tmp" && mv "$0.tmp" "$0"; done',
         progress.path,
       ],
     );
@@ -60,15 +60,51 @@ void main() {
       if (received == 0) listening.pause();
       received += chunk.length;
     }, onDone: done.complete);
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-    final reached = int.parse(progress.readAsStringSync());
+
+    final reached = await _waitForStableProgress(progress);
     expect(reached, lessThan(4000));
     await Future<void>.delayed(const Duration(milliseconds: 300));
-    expect(int.parse(progress.readAsStringSync()), reached);
+    expect(_readProgress(progress), reached);
 
     listening.resume();
     await done.future;
     expect(received, 4000 * 1024);
+    expect(await pty.exitCode, 0);
+  }, skip: Platform.isWindows);
+
+  test('slow await-for consumer keeps producer bounded within window', () async {
+    final dir = await Directory.systemTemp.createTemp('fl-tty-pty-');
+    addTearDown(() => dir.delete(recursive: true));
+    final progress = File('${dir.path}/at');
+    // 500 iterations * 16 KiB = 8 MiB total, well above the 32 * 4 KiB window.
+    final pty = Pty.start(
+      '/bin/sh',
+      arguments: [
+        '-c',
+        r'stty -opost; blk=$(printf %016384d 0); i=0; while [ $i -lt 500 ]; do printf %s "$blk"; i=$((i+1)); echo $i > "$0.tmp" && mv "$0.tmp" "$0"; done',
+        progress.path,
+      ],
+    );
+
+    var chunks = 0;
+    var received = 0;
+    int? reachedAfterSlowChunks;
+    await for (final chunk in pty.output) {
+      received += chunk.length;
+      chunks++;
+      if (chunks <= 40) {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        if (chunks == 40) {
+          reachedAfterSlowChunks = _readProgress(progress);
+        }
+      }
+    }
+
+    // With 40 chunks (<= 160 KiB) consumed plus 32-chunk window (128 KiB) and
+    // kernel PTY buffer, the producer must stay far below the 500-block total.
+    expect(reachedAfterSlowChunks, isNotNull);
+    expect(reachedAfterSlowChunks!, lessThan(100));
+    expect(received, 500 * 16384);
     expect(await pty.exitCode, 0);
   }, skip: Platform.isWindows);
 
@@ -115,4 +151,29 @@ void _startAndPause(String ended) {
     '/bin/sh',
     arguments: ['-c', r'head -c 2000000 /dev/zero | tr "\0" x; : > "$0"', ended],
   ).output.listen((_) {}).pause();
+}
+
+int? _readProgress(File progress) {
+  if (!progress.existsSync()) return null;
+  final text = progress.readAsStringSync().trim();
+  if (text.isEmpty) return null;
+  return int.tryParse(text);
+}
+
+Future<int> _waitForStableProgress(File progress) async {
+  int? last;
+  var stable = 0;
+  for (var i = 0; i < 60; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final current = _readProgress(progress);
+    if (current == null) continue;
+    if (current == last) {
+      stable++;
+      if (stable >= 4) return current;
+    } else {
+      last = current;
+      stable = 0;
+    }
+  }
+  return last ?? (throw StateError('Progress file was never written'));
 }

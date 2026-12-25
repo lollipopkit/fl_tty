@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -146,31 +147,88 @@ class Pty implements Finalizable {
   /// closed at the end of output whether or not anyone reads it.
   late final _output = () {
     late final StreamController<Uint8List> controller;
-    // Chunks the listener is not asking for yet: not acknowledged, which keeps
-    // the read thread from sending more.
-    var held = 0;
-    void take() {
-      for (; held > 0; held--) {
-        if (!_released) native.pty_ack_read(_handle);
+    // Chunks buffered while the listener is paused: kept unacknowledged until
+    // actually dispatched so backpressure stays bounded under `await for`.
+    final queue = ListQueue<Uint8List>();
+    var eof = false;
+    var cancelled = false;
+    var pumpScheduled = false;
+
+    void ack() {
+      if (!_released) native.pty_ack_read(_handle);
+    }
+
+    void closeIfDone() {
+      if (eof && queue.isEmpty && !controller.isClosed) {
+        controller.close();
       }
     }
 
-    controller = StreamController<Uint8List>(onResume: take, onCancel: take);
-    _stdoutPort.listen((message) {
-      if (message is Uint8List) {
-        controller.add(message);
-        held++;
-        // Nobody listening is no reason to stop a process: its exit may be all
-        // that is waited for.
-        if (!(controller.hasListener && controller.isPaused)) take();
-      } else if (message == null) {
-        _stdoutPort.close();
+    late void Function() pump;
+    void schedulePump() {
+      if (pumpScheduled) return;
+      pumpScheduled = true;
+      scheduleMicrotask(() {
+        pumpScheduled = false;
+        pump();
+      });
+    }
+
+    pump = () {
+      if (cancelled || pumpScheduled) return;
+      // Nobody listening is no reason to stop a process: its exit may be all
+      // that is waited for.
+      if (controller.hasListener && controller.isPaused) return;
+      if (queue.isEmpty) {
+        closeIfDone();
+        return;
       }
-    }, onDone: () {
-      controller.close();
-      _outputEnded = true;
-      _release();
-    });
+      final chunk = queue.removeFirst();
+      controller.add(chunk);
+      ack();
+      // Yield a microtask before dispatching the next chunk so a listener that
+      // pauses on delivery (such as `await for`) can pause before another chunk
+      // is acknowledged.
+      if (queue.isNotEmpty) {
+        schedulePump();
+      } else {
+        closeIfDone();
+      }
+    };
+
+    void onCancel() {
+      cancelled = true;
+      while (queue.isNotEmpty) {
+        queue.removeFirst();
+        ack();
+      }
+      closeIfDone();
+    }
+
+    controller = StreamController<Uint8List>(
+      onResume: pump,
+      onCancel: onCancel,
+    );
+    _stdoutPort.listen(
+      (message) {
+        if (message is Uint8List) {
+          if (cancelled) {
+            ack();
+            return;
+          }
+          queue.add(message);
+          pump();
+        } else if (message == null) {
+          _stdoutPort.close();
+        }
+      },
+      onDone: () {
+        eof = true;
+        _outputEnded = true;
+        _release();
+        closeIfDone();
+      },
+    );
     return controller;
   }();
 
