@@ -17,6 +17,24 @@ void main() {
     expect(await pty.exitCode, 0);
   }, skip: Platform.isWindows);
 
+  test('a local session says how its program ended', () async {
+    final backend = LocalShellBackend();
+    addTearDown(backend.close);
+    Future<int?> run(String command, {bool close = false}) async {
+      final session = await backend.execute(command, width: 80, height: 24) as ExitStatusShell;
+      session.stdout?.listen((_) {});
+      expect(session.exitCode, isNull);
+      if (close) session.close();
+      await session.done;
+      return session.exitCode;
+    }
+
+    expect(await run('exit 3'), 3);
+    expect(await run('true'), 0);
+    // Hung up on.
+    expect(await run('exec sleep 60', close: true), isNegative);
+  }, skip: Platform.isWindows);
+
   test('an ended one leaves no descriptor and no thread', () async {
     int entries(String of) => Directory('/proc/self/$of').listSync().length;
     Future<void> once() async {
