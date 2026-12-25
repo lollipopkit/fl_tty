@@ -1,3 +1,6 @@
+@TestOn('!windows')
+library;
+
 import 'dart:async';
 import 'dart:io';
 
@@ -25,6 +28,9 @@ void main() {
   /// Holds back the end of the download until completed.
   Completer<void>? held;
 
+  /// Completes once the first chunk has been flushed by the test server.
+  Completer<void>? firstChunkSent;
+
   setUpAll(() {
     LinuxDistros.adopt(
       RootfsManifest.parse(
@@ -35,6 +41,7 @@ void main() {
 
   setUp(() async {
     held = null;
+    firstChunkSent = null;
     container = await Directory.systemTemp.createTemp('rootfs-install-');
     final old = Directory('${container.path}/alpine')..createSync();
     File('${old.path}/.installed').writeAsStringSync(installed.encode());
@@ -47,11 +54,14 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((req) async {
       final res = req.response..contentLength = archive.length;
-      res.add(archive.sublist(0, 10));
-      await res.flush();
-      await held?.future;
-      res.add(archive.sublist(10));
-      await res.close().catchError((_) {});
+      try {
+        res.add(archive.sublist(0, 10));
+        await res.flush();
+        if (firstChunkSent?.isCompleted == false) firstChunkSent!.complete();
+        await held?.future;
+        res.add(archive.sublist(10));
+        await res.close();
+      } catch (_) {}
     });
   });
 
@@ -100,12 +110,13 @@ void main() {
 
   test('an update that is cancelled leaves the system', () async {
     held = Completer();
+    firstChunkSent = Completer();
     final cancel = CancelToken();
     final updating = expectLater(
       update(release(), cancel: cancel),
       throwsA(isA<DioException>()),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await firstChunkSent!.future;
     cancel.cancel();
     await updating;
     await expectUntouched();
@@ -114,7 +125,12 @@ void main() {
   test('so does another file than was signed for', () async {
     await expectLater(update(release(digest: '0' * 64)), throwsStateError);
     await expectUntouched();
-    await expectLater(update(release(size: 5)), throwsStateError);
+    final cancel = CancelToken();
+    await expectLater(
+      update(release(size: 5), cancel: cancel),
+      throwsStateError,
+    );
+    expect(cancel.isCancelled, isFalse);
     await expectUntouched();
   });
 

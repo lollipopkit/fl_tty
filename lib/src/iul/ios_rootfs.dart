@@ -268,11 +268,10 @@ abstract final class IosRootfs {
       },
       beforeSwap: () async {
         if (into != null) {
-          _detachForReplacing(id);
+          await _detachOrThrow(id);
         } else {
-          // What a build that unpacked in place did not finish: never listed,
-          // and in the way.
-          // TODO: remove once no install can still have one.
+          // Remove any leftover directory from an incomplete legacy in-place
+          // unpack (never listed as a profile, and in the way of commit).
           await RootfsTrees.remove(Directory(container.joinPath(id)));
         }
         await _deleteDevStore(id);
@@ -284,15 +283,23 @@ abstract final class IosRootfs {
     return profile;
   }
 
-  /// Has the engine let go of what it mounted from [id]'s tree, which is about
-  /// to go. With a session still holding the mount, taking the tree from under
-  /// it parks the engine.
-  static void _detachForReplacing(String id) {
-    final err = detach(id);
-    if (err == _ebusy) throw StateError('The Linux system is still in use');
-    if (err < 0 && err != alreadyBooted) {
+  /// Unmounts [id]'s filesystems before its tree is removed or replaced.
+  ///
+  /// Retries on [_ebusy] because closing a terminal hangs its shell up
+  /// asynchronously, so `/dev/pts` can remain busy briefly after the last
+  /// session closes. Waiting here rather than in C keeps it off the main
+  /// isolate and out of `attached_lock`.
+  static Future<void> _detachOrThrow(String id) async {
+    var err = detach(id);
+    for (var i = 0; err == _ebusy && i < 10; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      err = detach(id);
+    }
+    if (err < 0) {
       throw StateError(
-        '${libL10n.fail}: ${libL10n.close} (${libL10n.system}: $err)',
+        err == _ebusy
+            ? 'The Linux system is still in use'
+            : 'The Linux system could not be detached ($err)',
       );
     }
   }
@@ -368,8 +375,9 @@ abstract final class IosRootfs {
     if (expected != null && current != expected) {
       throw StateError('The Linux system changed before it could be deleted');
     }
-    final root = rootOf(id);
-    if (root == null) return;
+    final container = _container;
+    if (container == null) return;
+    final root = container.joinPath(id);
     if (await FileSystemEntity.type(root, followLinks: false) !=
         FileSystemEntityType.directory) {
       throw StateError('The Linux system directory is no longer available');
@@ -377,59 +385,14 @@ abstract final class IosRootfs {
     if (openSessions(id) > 0) {
       throw StateError('The Linux system is still in use');
     }
-    // Before the directory goes: its `/dev` is a fakefs whose database is
-    // deleted with it (in [_devStore]), and the engine keeps the name attached
-    // until told otherwise.
-    //
-    // And only if that worked. Deleting the system under a mount that is still
-    // live takes the database with it, and the next thing the engine reads
-    // through that mount is a sqlite I/O error — which it answers with
-    // `die()`, parking whichever thread asked. Seen on a device as the whole
-    // app freezing a few seconds after a system was deleted.
-    // Retried, because the usual reason this fails is that it was asked too
-    // soon. Closing a terminal hangs its process up; the shell then has to be
-    // scheduled, take the signal and exit before the pty it held stops
-    // counting against `/dev/pts`, and deleting the system is one tap later.
-    // Measured on a device: the first attempt answers `_EBUSY` and names
-    // `/alpine/dev/pts`.
-    //
-    // Waiting here rather than inside the engine keeps it off the main
-    // isolate: `detach` is a blocking call, and looping it in C would hold
-    // both the app and `attached_lock` for as long as it took.
-    //
-    // Retrying is only worth it for the one error that time fixes. `detach`
-    // answers `_EBUSY` (-16) while something still holds a mount, and anything
-    // else — a name it will not accept, a machine that was never booted — will
-    // say the same thing on the tenth attempt as on the first. Ten identical
-    // failures then became "still in use", which was how deleting a system
-    // that had been installed but never opened became impossible.
-    var err = detach(id);
-    for (var i = 0; err == _ebusy && i < 10; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      err = detach(id);
-    }
-    if (err < 0) {
-      // Says which, rather than naming a cause it does not know. The number
-      // reaches here from two errno namespaces — the guest's for an unmount,
-      // the host's for a rejected name — so this cannot claim to read it.
-      // No advice attached any more. It used to say to restart the app, which
-      // was true while a session's terminal was released only when its task
-      // was reaped and nothing reaped one — `close_session` gives it up at
-      // hangup now (ShellBox #27), so a system that is genuinely busy has
-      // something running in it rather than something left over from a
-      // terminal that is already closed.
-      throw StateError(
-        err == _ebusy
-            ? 'The Linux system is still in use'
-            : 'The Linux system could not be detached ($err)',
-      );
-    }
-    // Remove from cache before the recursive delete so a concurrent
-    // applyNetSettings mid-iteration skips this profile and does not
-    // recreate its repository file after the tree was removed.
+    // Detach before deleting the tree: its `/dev` is a fakefs whose database
+    // in [_devStore] is deleted with it, and deleting under a live mount causes
+    // sqlite I/O errors that park the engine.
+    await _detachOrThrow(id);
+    // Remove from cache before deleting so a concurrent applyNetSettings
+    // mid-iteration skips this profile and does not recreate files inside it.
     _profiles.removeWhere((e) => e.id == id);
-    final dir = Directory(root);
-    await RootfsTrees.remove(dir);
+    await RootfsTrees.discard(container, id);
     await _deleteDevStore(id);
     await _scan();
   }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -112,26 +113,40 @@ Future<void> _download(
       receiveTimeout: const Duration(minutes: 10),
     ),
   );
-  final token = cancel ?? CancelToken();
+  final internalCancel = CancelToken();
+  var oversized = false;
+  if (cancel != null) {
+    if (cancel.isCancelled) {
+      internalCancel.cancel(cancel.cancelError?.error);
+    } else {
+      unawaited(
+        cancel.whenCancel.then((e) {
+          if (!internalCancel.isCancelled) {
+            internalCancel.cancel(e.error);
+          }
+        }),
+      );
+    }
+  }
   try {
     await dio.download(
       url,
       path,
-      cancelToken: token,
+      cancelToken: internalCancel,
       onReceiveProgress: (got, total) {
-        if (got > limit) {
-          if (!token.isCancelled) {
-            token.cancel(StateError('Rootfs archive exceeded $limit bytes'));
+        if (got > limit || (total > 0 && total > limit)) {
+          oversized = true;
+          if (!internalCancel.isCancelled) {
+            internalCancel.cancel();
           }
           return;
         }
-        onProgress(total > 0 ? got / total : null);
+        onProgress(total > 0 ? (got / total).clamp(0.0, 1.0) : null);
       },
     );
   } on DioException catch (e) {
-    final reason = e.error;
-    if (e.type == DioExceptionType.cancel && reason is StateError) {
-      throw reason;
+    if (e.type == DioExceptionType.cancel && oversized) {
+      throw StateError('Rootfs archive exceeded $limit bytes');
     }
     rethrow;
   } finally {
