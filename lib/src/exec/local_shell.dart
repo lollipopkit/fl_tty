@@ -376,10 +376,15 @@ class LocalShellBackend implements ShellBackend {
 }
 
 /// A short-lived Windows command, where a ConPTY can drop output at exit.
-class _LocalProcessSession implements ShellSession {
-  _LocalProcessSession(this._process);
+class _LocalProcessSession implements ExitStatusShell {
+  _LocalProcessSession(this._process) {
+    unawaited(_process.exitCode.then((code) => exitCode = code));
+  }
 
   final Process _process;
+
+  @override
+  int? exitCode;
 
   @override
   Stream<Uint8List> get stdout => _process.stdout.map(Uint8List.fromList);
@@ -401,16 +406,19 @@ class _LocalProcessSession implements ShellSession {
 }
 
 /// [ShellSession] on a local pseudo-terminal.
-class _LocalShellSession implements PausableShell {
+class _LocalShellSession implements PausableShell, ExitStatusShell {
   _LocalShellSession(this._pty) {
-    unawaited(_pty.exitCode.then((_) => _exited = true));
+    unawaited(_pty.exitCode.then((code) => exitCode = code));
   }
 
   final Pty _pty;
 
+  @override
+  int? exitCode;
+
   /// Whether the shell is already gone, so [close] neither signals a pid that
   /// may since have been reused nor schedules a second attempt at nothing.
-  var _exited = false;
+  bool get _exited => exitCode != null;
 
   @override
   Stream<Uint8List>? get stdout => _pty.output;

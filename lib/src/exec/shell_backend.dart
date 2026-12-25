@@ -33,6 +33,12 @@ abstract interface class ShellSession {
 /// up in memory on this one.
 abstract interface class PausableShell implements ShellSession {}
 
+/// A [ShellSession] that can say how its program ended.
+abstract interface class ExitStatusShell implements ShellSession {
+  /// Its exit status: null until [done], and negative where a signal ended it.
+  int? get exitCode;
+}
+
 /// Where a [ShellSession] comes from, and what else that source can do.
 abstract interface class ShellBackend {
   /// Whether the source itself is dead. A session ending does not imply this:
