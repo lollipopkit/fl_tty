@@ -28,6 +28,11 @@ abstract interface class ShellSession {
   void close();
 }
 
+/// A [ShellSession] whose program waits while its output streams are paused:
+/// the pause reaches the far end, where another shell's bytes would only pile
+/// up in memory on this one.
+abstract interface class PausableShell implements ShellSession {}
+
 /// Where a [ShellSession] comes from, and what else that source can do.
 abstract interface class ShellBackend {
   /// Whether the source itself is dead. A session ending does not imply this:

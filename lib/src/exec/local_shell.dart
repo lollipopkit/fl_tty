@@ -401,7 +401,7 @@ class _LocalProcessSession implements ShellSession {
 }
 
 /// [ShellSession] on a local pseudo-terminal.
-class _LocalShellSession implements ShellSession {
+class _LocalShellSession implements PausableShell {
   _LocalShellSession(this._pty) {
     unawaited(_pty.exitCode.then((_) => _exited = true));
   }

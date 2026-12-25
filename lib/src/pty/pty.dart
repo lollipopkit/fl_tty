@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -21,14 +22,22 @@ void _ensureInitialized() {
 /// Pty represents a process running in a pseudo-terminal.
 ///
 /// To create a Pty, use [Pty.start].
-class Pty {
+class Pty implements Finalizable {
+  /// Lets go of a terminal whose isolate ends before it does (a hot restart, an
+  /// Android engine torn down): nobody is left to read it, and what runs in it
+  /// would wait for ever.
+  static final _finalizer = NativeFinalizer(
+    Native.addressOf<NativeFunction<Void Function(Pointer<native.PtyHandle>)>>(
+      native.pty_close,
+    ).cast(),
+  );
+
   final String executable;
 
   final List<String> arguments;
 
   /// Spawns a process in a pseudo-terminal. The arguments have the same meaning
   /// as in [Process.start].
-  /// [ackRead] indicates if the pty should wait for a call to [Pty.ackRead] before sending the next data.
   Pty.start(
     this.executable, {
     this.arguments = const [],
@@ -36,7 +45,6 @@ class Pty {
     Map<String, String>? environment,
     int rows = 25,
     int columns = 80,
-    bool ackRead = false,
   }) {
     try {
       _ensureInitialized();
@@ -80,7 +88,6 @@ class Pty {
         options.ref.environment = envp.cast();
         options.ref.stdout_port = _stdoutPort.sendPort.nativePort;
         options.ref.exit_port = _exitPort.sendPort.nativePort;
-        options.ref.ackRead = ackRead;
 
         if (workingDirectory != null) {
           options.ref.working_directory = allocUtf8(workingDirectory).cast();
@@ -102,6 +109,8 @@ class Pty {
         throw StateError('Failed to create PTY: ${_getPtyError()}');
       }
 
+      _finalizer.attach(this, _handle.cast(), detach: this);
+      pid = native.pty_getpid(_handle);
       _output;
       _exitPort.first.then(_onExitCode);
     } catch (_) {
@@ -119,27 +128,118 @@ class Pty {
 
   late final Pointer<native.PtyHandle> _handle;
 
+  /// Given back once the process has exited and its output has ended: until
+  /// then the terminal is in use, by what the process left running too.
+  var _released = false;
+
   /// The output stream from the pseudo-terminal. Note that pseudo-terminals
   /// do not distinguish between stdout and stderr.
   ///
   /// Ends once everything the process wrote has been delivered, which may be
-  /// after [exitCode] completes: on Linux, Android and macOS the end is a
-  /// marker the read thread posts after the last chunk.
+  /// after [exitCode] completes: the end is a marker the read thread posts after
+  /// the last chunk.
+  ///
+  /// Paused, it pauses the process: what it writes past the terminal's own
+  /// buffer and a little more waits until this is resumed.
   Stream<Uint8List> get output => _output.stream;
 
   /// What [_stdoutPort] delivers, listened to from the start so the port is
   /// closed at the end of output whether or not anyone reads it.
   late final _output = () {
-    final controller = StreamController<Uint8List>();
-    _stdoutPort.listen((message) {
-      if (message is Uint8List) {
-        controller.add(message);
-      } else if (message == null) {
-        _stdoutPort.close();
+    late final StreamController<Uint8List> controller;
+    // Chunks buffered while the listener is paused: kept unacknowledged until
+    // actually dispatched so backpressure stays bounded under `await for`.
+    final queue = ListQueue<Uint8List>();
+    var eof = false;
+    var cancelled = false;
+    var pumpScheduled = false;
+
+    void ack() {
+      if (!_released) native.pty_ack_read(_handle);
+    }
+
+    void closeIfDone() {
+      if (eof && queue.isEmpty && !controller.isClosed) {
+        controller.close();
       }
-    }, onDone: controller.close);
+    }
+
+    late void Function() pump;
+    void schedulePump() {
+      if (pumpScheduled) return;
+      pumpScheduled = true;
+      scheduleMicrotask(() {
+        pumpScheduled = false;
+        pump();
+      });
+    }
+
+    pump = () {
+      if (cancelled || pumpScheduled) return;
+      // Nobody listening is no reason to stop a process: its exit may be all
+      // that is waited for.
+      if (controller.hasListener && controller.isPaused) return;
+      if (queue.isEmpty) {
+        closeIfDone();
+        return;
+      }
+      final chunk = queue.removeFirst();
+      controller.add(chunk);
+      ack();
+      // Yield a microtask before dispatching the next chunk so a listener that
+      // pauses on delivery (such as `await for`) can pause before another chunk
+      // is acknowledged.
+      if (queue.isNotEmpty) {
+        schedulePump();
+      } else {
+        closeIfDone();
+      }
+    };
+
+    void onCancel() {
+      cancelled = true;
+      while (queue.isNotEmpty) {
+        queue.removeFirst();
+        ack();
+      }
+      closeIfDone();
+    }
+
+    controller = StreamController<Uint8List>(
+      onResume: pump,
+      onCancel: onCancel,
+    );
+    _stdoutPort.listen(
+      (message) {
+        if (message is Uint8List) {
+          if (cancelled) {
+            ack();
+            return;
+          }
+          queue.add(message);
+          pump();
+        } else if (message == null) {
+          _stdoutPort.close();
+        }
+      },
+      onDone: () {
+        eof = true;
+        _outputEnded = true;
+        _release();
+        closeIfDone();
+      },
+    );
     return controller;
   }();
+
+  var _outputEnded = false;
+
+  void _release() {
+    if (_released || !_outputEnded || !_exitCodeCompleter.isCompleted) return;
+    _released = true;
+    _finalizer.detach(this);
+    native.pty_close(_handle);
+  }
 
   /// A `Future` which completes with the exit code of the process
   /// when the process completes.
@@ -170,10 +270,13 @@ class Pty {
   Future<int> get exitCode => _exitCodeCompleter.future;
 
   /// The process id of the process running in the pseudo-terminal.
-  int get pid => native.pty_getpid(_handle);
+  late final int pid;
 
   /// Write data to the pseudo-terminal.
+  ///
+  /// Nothing once the process has exited and its output has ended.
   void write(Uint8List data) {
+    if (_released) return;
     final buf = malloc<Int8>(data.length);
     buf.asTypedList(data.length).setAll(0, data);
     native.pty_write(_handle, buf.cast(), data.length);
@@ -182,6 +285,7 @@ class Pty {
 
   /// Resize the pseudo-terminal.
   void resize(int rows, int cols) {
+    if (_released) return;
     native.pty_resize(_handle, rows, cols);
   }
 
@@ -194,19 +298,10 @@ class Pty {
     return Process.killPid(pid, signal);
   }
 
-  /// indicates that a data chunk has been processed.
-  /// This is needed when ackRead is set to true as the pty will wait for this signal to happen
-  /// before any additional data is sent.
-  void ackRead() {
-    native.pty_ack_read(_handle);
-  }
-
   void _onExitCode(dynamic exitCode) {
-    // Elsewhere the output closes on the read thread's end marker — see
-    // [output]. Windows' read thread posts none.
-    if (Platform.isWindows) _stdoutPort.close();
     _exitPort.close();
     _exitCodeCompleter.complete(exitCode);
+    _release();
   }
 }
 

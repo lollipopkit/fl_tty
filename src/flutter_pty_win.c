@@ -293,41 +293,113 @@ static LPWSTR build_working_directory(char *working_directory)
     return utf8_to_wide(working_directory);
 }
 
-typedef struct ReadLoopOptions
+/// Chunks of output that may be on their way to Dart, not yet taken there. The
+/// console then fills up and the program in it waits, as it does for a screen
+/// that is slow to draw.
+#define OUTPUT_WINDOW 32
+
+typedef struct PendingWrite
 {
-    HANDLE fd;
+    struct PendingWrite *next;
 
-    Dart_Port port;
+    DWORD length;
 
-    HANDLE hMutex;
+    char data[];
 
-    BOOL ackRead;
+} PendingWrite;
 
-} ReadLoopOptions;
+/// Shared by the threads below and the Dart object: each holds it once, and the
+/// last to let go frees it (`release`).
+typedef struct PtyHandle
+{
+    HANDLE inputWriteSide;
+
+    HANDLE outputReadSide;
+
+    HANDLE process;
+
+    /// NULL once the process has exited.
+    HPCON hPty;
+
+    /// Held while `hPty` is used or taken away, and for what is to be written.
+    CRITICAL_SECTION lock;
+
+    /// More to write, or `closed`.
+    CONDITION_VARIABLE written;
+
+    PendingWrite *first;
+
+    PendingWrite *last;
+
+    /// The Dart object has let go: nothing more is written.
+    BOOL closed;
+
+    DWORD dwProcessId;
+
+    volatile LONG users;
+
+    /// Nothing more is held back: the process has exited, or the Dart object
+    /// has let go.
+    volatile LONG draining;
+
+    /// How many more chunks may be sent before one is taken.
+    HANDLE window;
+
+    Dart_Port stdout_port;
+
+    Dart_Port exit_port;
+
+} PtyHandle;
+
+static void release(PtyHandle *handle)
+{
+    if (InterlockedDecrement(&handle->users) > 0)
+    {
+        return;
+    }
+
+    CloseHandle(handle->inputWriteSide);
+    if (handle->outputReadSide != NULL)
+    {
+        CloseHandle(handle->outputReadSide);
+    }
+    CloseHandle(handle->process);
+    CloseHandle(handle->window);
+    while (handle->first != NULL)
+    {
+        PendingWrite *next = handle->first->next;
+        free(handle->first);
+        handle->first = next;
+    }
+    DeleteCriticalSection(&handle->lock);
+    free(handle);
+}
+
+/// Lets the read thread go on to the end, whoever takes the output.
+static void drain(PtyHandle *handle)
+{
+    InterlockedExchange(&handle->draining, 1);
+    ReleaseSemaphore(handle->window, 1, NULL);
+}
 
 static DWORD WINAPI read_loop(LPVOID arg)
 {
-    ReadLoopOptions *options = (ReadLoopOptions *)arg;
+    PtyHandle *handle = (PtyHandle *)arg;
 
-    char buffer[1024];
+    char buffer[4096];
 
     while (1)
     {
         DWORD readlen = 0;
 
-        if (options->ackRead)
+        if (!InterlockedCompareExchange(&handle->draining, 0, 0))
         {
-            WaitForSingleObject(options->hMutex, INFINITE);
+            WaitForSingleObject(handle->window, INFINITE);
         }
 
-        BOOL ok = ReadFile(options->fd, buffer, sizeof(buffer), &readlen, NULL);
+        BOOL ok = ReadFile(handle->outputReadSide, buffer, sizeof(buffer), &readlen, NULL);
 
-        if (!ok)
-        {
-            break;
-        }
-
-        if (readlen <= 0)
+        if (!ok || readlen == 0)
         {
             break;
         }
@@ -338,91 +410,107 @@ static DWORD WINAPI read_loop(LPVOID arg)
         result.value.as_typed_data.length = readlen;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
-        Dart_PostCObject_DL(options->port, &result);
+        if (!Dart_PostCObject_DL(handle->stdout_port, &result))
+        {
+            // Its isolate is gone, and would never say it took this.
+            drain(handle);
+        }
     }
 
+    // End of output, after the last chunk on the same port: see the Unix one.
+    Dart_CObject end;
+    end.type = Dart_CObject_kNull;
+    Dart_PostCObject_DL(handle->stdout_port, &end);
+
+    release(handle);
     return 0;
 }
 
-static void start_read_thread(HANDLE fd, Dart_Port port, HANDLE mutex, BOOL ackRead)
+/// Writes what is queued, in order. The console may not take it before its
+/// output is read, so never the thread that reads that: the Dart one.
+static DWORD WINAPI write_loop(LPVOID arg)
 {
-    ReadLoopOptions *options = malloc(sizeof(ReadLoopOptions));
+    PtyHandle *handle = (PtyHandle *)arg;
 
-    options->fd = fd;
-    options->port = port;
-    options->hMutex = mutex;
-    options->ackRead = ackRead;
-
-    DWORD thread_id;
-
-    HANDLE thread = CreateThread(NULL, 0, read_loop, options, 0, &thread_id);
-
-    if (thread == NULL)
+    while (1)
     {
-        free(options);
+        EnterCriticalSection(&handle->lock);
+        while (handle->first == NULL && !handle->closed)
+        {
+            SleepConditionVariableCS(&handle->written, &handle->lock, INFINITE);
+        }
+        if (handle->closed)
+        {
+            LeaveCriticalSection(&handle->lock);
+            break;
+        }
+        PendingWrite *next = handle->first;
+        handle->first = next->next;
+        if (handle->first == NULL)
+        {
+            handle->last = NULL;
+        }
+        LeaveCriticalSection(&handle->lock);
+
+        DWORD done = 0;
+        while (done < next->length)
+        {
+            DWORD n = 0;
+            // Fails once the console is closed: nobody is left to read it.
+            if (!WriteFile(handle->inputWriteSide, next->data + done, next->length - done, &n, NULL) || n == 0)
+            {
+                break;
+            }
+            done += n;
+        }
+        free(next);
     }
+
+    release(handle);
+    return 0;
 }
-
-typedef struct WaitExitOptions
-{
-    HANDLE pid;
-
-    Dart_Port port;
-
-    HANDLE hMutex;
-} WaitExitOptions;
 
 static DWORD WINAPI wait_exit_thread(LPVOID arg)
 {
-    WaitExitOptions *options = (WaitExitOptions *)arg;
+    PtyHandle *handle = (PtyHandle *)arg;
 
     DWORD exit_code = 0;
 
-    WaitForSingleObject(options->pid, INFINITE);
+    WaitForSingleObject(handle->process, INFINITE);
 
-    GetExitCodeProcess(options->pid, &exit_code);
+    GetExitCodeProcess(handle->process, &exit_code);
 
-    CloseHandle(options->pid);
-    CloseHandle(options->hMutex);
+    Dart_PostInteger_DL(handle->exit_port, exit_code);
 
-    Dart_PostInteger_DL(options->port, exit_code);
+    // The console outlives the process in it: closed, it writes what is left
+    // and its host exits, which ends the output. It waits for that to be read
+    // on versions before Windows 11 24H2, so the reader must not be held back.
+    EnterCriticalSection(&handle->lock);
+    HPCON console = handle->hPty;
+    handle->hPty = NULL;
+    LeaveCriticalSection(&handle->lock);
+    drain(handle);
+    ClosePseudoConsole(console);
 
+    release(handle);
     return 0;
 }
 
-static void start_wait_exit_thread(HANDLE pid, Dart_Port port, HANDLE mutex)
+/// Runs [body] on a thread of its own, which holds [handle].
+static BOOL start_thread(PtyHandle *handle, LPTHREAD_START_ROUTINE body)
 {
-    WaitExitOptions *options = malloc(sizeof(WaitExitOptions));
+    InterlockedIncrement(&handle->users);
 
-    options->pid = pid;
-    options->port = port;
-    options->hMutex = mutex;
-
-    DWORD thread_id;
-
-    HANDLE thread = CreateThread(NULL, 0, wait_exit_thread, options, 0, &thread_id);
+    HANDLE thread = CreateThread(NULL, 0, body, handle, 0, NULL);
 
     if (thread == NULL)
     {
-        free(options);
+        InterlockedDecrement(&handle->users);
+        return FALSE;
     }
+    CloseHandle(thread);
+    return TRUE;
 }
-
-typedef struct PtyHandle
-{
-    PHANDLE inputWriteSide;
-
-    PHANDLE outputReadSide;
-
-    HPCON hPty;
-
-    DWORD dwProcessId;
-
-    BOOL ackRead;
-
-    HANDLE hMutex;
-
-} PtyHandle;
 
 char *error_message = NULL;
 
@@ -446,7 +534,7 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     PROCESS_INFORMATION processInfo;
     ZeroMemory(&processInfo, sizeof(processInfo));
 
-    HANDLE mutex = NULL;
+    HANDLE window = NULL;
     PtyHandle *pty = NULL;
 
     if (!CreatePipe(&inputReadSide, &inputWriteSide, NULL, 0))
@@ -574,34 +662,62 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     CloseHandle(processInfo.hThread);
     processInfo.hThread = NULL;
 
-    pty = malloc(sizeof(PtyHandle));
+    window = CreateSemaphore(
+        NULL,              // default security attributes
+        OUTPUT_WINDOW,     // initial count
+        OUTPUT_WINDOW + 1, // maximum count: `drain` adds one
+        NULL);
+    if (window == NULL)
+    {
+        error_message = "Failed to create semaphore";
+        goto fail;
+    }
+
+    pty = calloc(1, sizeof(PtyHandle));
     if (pty == NULL)
     {
         error_message = "Failed to allocate pty handle";
         goto fail;
     }
 
-    mutex = CreateSemaphore(
-        NULL, // default security attributes
-        1,    // initial count
-        1,    // maximum count
-        NULL);
-    if (mutex == NULL)
-    {
-        error_message = "Failed to create semaphore";
-        goto fail;
-    }
-
-    start_read_thread(outputReadSide, options->stdout_port, mutex, options->ackRead);
-
-    start_wait_exit_thread(processInfo.hProcess, options->exit_port, mutex);
-
     pty->inputWriteSide = inputWriteSide;
     pty->outputReadSide = outputReadSide;
+    pty->process = processInfo.hProcess;
     pty->hPty = hPty;
     pty->dwProcessId = processInfo.dwProcessId;
-    pty->ackRead = options->ackRead;
-    pty->hMutex = mutex;
+    pty->window = window;
+    pty->users = 1;
+    pty->stdout_port = options->stdout_port;
+    pty->exit_port = options->exit_port;
+    InitializeCriticalSection(&pty->lock);
+    InitializeConditionVariable(&pty->written);
+
+    if (!start_thread(pty, wait_exit_thread))
+    {
+        error_message = "Failed to start a thread";
+        DeleteCriticalSection(&pty->lock);
+        goto fail;
+    }
+    // The handle's from here: the thread above closes the console once the
+    // process has exited.
+    if (!start_thread(pty, read_loop))
+    {
+        error_message = "Failed to start a thread";
+        TerminateProcess(processInfo.hProcess, 1);
+        // Unread, it would hold up closing the console.
+        CloseHandle(pty->outputReadSide);
+        pty->outputReadSide = NULL;
+        release(pty);
+        return NULL;
+    }
+
+    if (!start_thread(pty, write_loop))
+    {
+        error_message = "Failed to start a thread";
+        TerminateProcess(processInfo.hProcess, 1);
+        pty_close(pty);
+        return NULL;
+    }
 
     return pty;
 
@@ -635,9 +751,9 @@ fail:
         TerminateProcess(processInfo.hProcess, 1);
         CloseHandle(processInfo.hProcess);
     }
-    if (mutex != NULL)
+    if (window != NULL)
     {
-        CloseHandle(mutex);
+        CloseHandle(window);
     }
     if (pty != NULL)
     {
@@ -671,21 +787,53 @@ fail:
 
 FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
 {
-    DWORD bytesWritten;
+    if (length <= 0)
+    {
+        return;
+    }
 
-    WriteFile(handle->inputWriteSide, buffer, length, &bytesWritten, NULL);
+    PendingWrite *next = malloc(sizeof(PendingWrite) + length);
+    if (next == NULL)
+    {
+        return;
+    }
+    next->next = NULL;
+    next->length = (DWORD)length;
+    memcpy(next->data, buffer, length);
 
-    FlushFileBuffers(handle->inputWriteSide);
-
-    return;
+    EnterCriticalSection(&handle->lock);
+    if (handle->closed)
+    {
+        LeaveCriticalSection(&handle->lock);
+        free(next);
+        return;
+    }
+    if (handle->last == NULL)
+    {
+        handle->first = next;
+    }
+    else
+    {
+        handle->last->next = next;
+    }
+    handle->last = next;
+    WakeConditionVariable(&handle->written);
+    LeaveCriticalSection(&handle->lock);
 }
 
 FFI_PLUGIN_EXPORT void pty_ack_read(PtyHandle *handle)
 {
-    if (handle->ackRead)
-    {
-        ReleaseSemaphore(handle->hMutex, 1, NULL);
-    }
+    ReleaseSemaphore(handle->window, 1, NULL);
+}
+
+FFI_PLUGIN_EXPORT void pty_close(PtyHandle *handle)
+{
+    EnterCriticalSection(&handle->lock);
+    handle->closed = TRUE;
+    WakeAllConditionVariable(&handle->written);
+    LeaveCriticalSection(&handle->lock);
+    drain(handle);
+    release(handle);
 }
 
 FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
@@ -695,7 +843,11 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
     size.X = cols;
     size.Y = rows;
 
-    return ResizePseudoConsole(handle->hPty, size);
+    EnterCriticalSection(&handle->lock);
+    HRESULT result = handle->hPty == NULL ? E_HANDLE : ResizePseudoConsole(handle->hPty, size);
+    LeaveCriticalSection(&handle->lock);
+
+    return result;
 }
 
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle)
