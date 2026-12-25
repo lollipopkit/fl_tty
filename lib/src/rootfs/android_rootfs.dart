@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart' show listEquals;
@@ -12,9 +11,9 @@ import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/installed_profile.dart';
 import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
+import 'package:fl_tty/src/rootfs/rootfs_install.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
 import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
-import 'package:fl_tty/src/rootfs/rootfs_unpack.dart';
 import 'package:fl_tty/src/rootfs/linux_distro.dart';
 import 'package:fl_tty/src/rootfs/rootfs_manifest.dart';
 
@@ -229,113 +228,27 @@ abstract final class AndroidRootfs {
     if ((_activeProfiles[id] ?? 0) > 0) {
       throw StateError('The Linux system is still in use');
     }
-    final stagingRoot = RootfsTrees.stagingPath(container, id);
-    final mirror = linuxMirror(distro);
     // Read once, for the reason the mirror is.
     final chosen = release ?? distro.preferred;
-
-    final dir = Directory(stagingRoot);
-    // Build the replacement beside the live tree. A cancelled download,
-    // digest mismatch, or extraction failure must leave the last good system
-    // untouched.
-    await dir.create(recursive: true);
-
-    final archive = stagingRoot.joinPath('rootfs.tar.gz');
-    try {
-      final dio = Dio(
-        BaseOptions(
-          connectTimeout: const Duration(seconds: 30),
-          receiveTimeout: const Duration(minutes: 10),
-        ),
-      );
-      final downloadCancel = cancel ?? CancelToken();
-      final sizeLimit = chosen.source.sizeBytes;
-      try {
-        await dio.download(
-          chosen.source.urlOn(mirror, distro.defaultMirror),
-          archive,
-          cancelToken: downloadCancel,
-          onReceiveProgress: (got, total) {
-            if (got > sizeLimit && !downloadCancel.isCancelled) {
-              downloadCancel.cancel(
-                StateError('Rootfs archive exceeded $sizeLimit bytes'),
-              );
-              return;
-            }
-            onProgress?.call(total > 0 ? got / total : null);
-          },
-        );
-      } on DioException catch (e) {
-        final reason = e.error;
-        if (e.type == DioExceptionType.cancel && reason is StateError) {
-          throw reason;
-        }
-        rethrow;
-      }
-
-      final digest = await _sha256Of(File(archive));
-      if (digest != chosen.source.sha256) {
-        throw StateError(
-          'The rootfs did not match its digest and was discarded. '
-          'Expected ${chosen.source.sha256}, got $digest.',
-        );
-      }
-
-      await _unpack(archive, stagingRoot, source: chosen.source);
-
-      await seedResolvConf(stagingRoot, nameservers: linuxNameservers());
-      await seedRepositories(
-        stagingRoot,
-        distro: distro,
-        release: chosen,
-        mirror: mirror,
-      );
-      await seedChsh(stagingRoot, force: true);
-      final profile = LinuxProfile(
-        id: id,
-        distro: distro,
-        version: chosen.version,
-        branch: chosen.branch,
-        label: label ?? into?.label ?? distro.label,
-      );
-      await (await rootfsFileForWrite(
-        stagingRoot,
-        '/${LinuxProfile.marker}',
-      )).writeAsString(profile.encode());
-      await RootfsTrees.commit(
-        container,
-        id,
-        stagingRoot,
-        replacing: into != null,
-      );
-      await _scan();
-      return profile;
-    } catch (_) {
-      // Nothing half-installed is left to be mistaken for a working one.
-      await RootfsTrees.remove(dir);
-      rethrow;
-    } finally {
-      final leftover = File(archive);
-      if (await leftover.exists()) await leftover.delete();
-    }
+    final profile = LinuxProfile(
+      id: id,
+      distro: distro,
+      version: chosen.version,
+      branch: chosen.branch,
+      label: label ?? into?.label ?? distro.label,
+    );
+    await installRootfs(
+      container: container,
+      profile: profile,
+      release: chosen,
+      mirror: linuxMirror(distro),
+      replacing: into != null,
+      onProgress: onProgress,
+      cancel: cancel,
+    );
+    await _scan();
+    return profile;
   }
-
-  /// Puts the downloaded rootfs on disk, whichever shape it came in — see
-  /// [RootfsUnpack], which iOS uses too.
-  ///
-  /// Not the system's tar, which this used to be. Run as the app's uid it
-  /// cannot `link()` in the app's own directory, so every hard link in Ubuntu
-  /// and Rocky failed (#1697), and it creates a directory at its recorded
-  /// `0555` before writing into it, which failed Rocky's
-  /// `ca-trust/.../directory-hash`. [RootfsUnpack] makes a hard link that
-  /// cannot be made a relative symlink, and keeps every directory
-  /// owner-writable — which `rpm` needs later as well: a package manager
-  /// cannot create its temp files in Rocky's `0555` `/usr/bin`.
-  static Future<void> _unpack(
-    String archivePath,
-    String root, {
-    required RootfsSource source,
-  }) => RootfsUnpack.extract(File(archivePath), Directory(root), source: source);
 
   /// Rewrites the resolver and repository files of a rootfs already on disk.
   ///
@@ -538,11 +451,4 @@ abstract final class AndroidRootfs {
     // avoid, reporting it as a permission error.
     'PROOT_LOADER': ?_loader,
   };
-
-  static Future<String> _sha256Of(File file) async {
-    // Streamed: the tarball is a few megabytes now and there is no reason for
-    // that to be a limit.
-    final digest = await sha256.bind(file.openRead()).first;
-    return digest.toString();
-  }
 }

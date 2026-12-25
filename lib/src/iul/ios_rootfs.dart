@@ -1,9 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart' show visibleForTesting;
@@ -17,9 +17,9 @@ import 'package:fl_tty/src/rootfs/guest_path.dart';
 import 'package:fl_tty/src/rootfs/installed_profile.dart';
 import 'package:fl_tty/src/rootfs/rootfs.dart';
 import 'package:fl_tty/src/rootfs/linux_seed.dart';
+import 'package:fl_tty/src/rootfs/rootfs_install.dart';
 import 'package:fl_tty/src/rootfs/rootfs_lifecycle.dart';
 import 'package:fl_tty/src/rootfs/rootfs_trees.dart';
-import 'package:fl_tty/src/rootfs/rootfs_unpack.dart';
 import 'package:fl_tty/src/rootfs/linux_distro.dart';
 import 'package:fl_tty/src/rootfs/rootfs_manifest.dart';
 
@@ -241,112 +241,66 @@ abstract final class IosRootfs {
 
     final id =
         into?.id ?? LinuxProfile.nextId(distro, _profiles.map((e) => e.id));
-    final root = container.joinPath(id);
-    // Read once, so that a setting changed mid-download cannot have the digest
-    // checked against one distribution and the repositories written for
-    // another.
-    final mirror = linuxMirror(distro);
-    // Read once for the same reason the mirror is: a release chosen while a
-    // refetched manifest replaced it underneath would have the digest checked
-    // against one file and the repositories written for another.
+    // Read once: a release chosen while a refetched manifest replaced it
+    // underneath would have the digest checked against one file and the
+    // repositories written for another.
     final chosen = release ?? distro.preferred;
-
-    final dir = Directory(root);
-    // Reinstalling in place deletes the tree, so the engine has to let go of
-    // what it mounted from it first. Only delete if detach succeeded;
-    // EBUSY means a session still holds the mount and deleting underneath
-    // it parks the engine.
-    if (into != null) {
-      if (openSessions(id) > 0) {
-        throw StateError('The Linux system is still in use');
-      }
-      final err = detach(id);
-      if (err == _ebusy) {
-        throw StateError('The Linux system is still in use');
-      }
-      if (err < 0 && err != alreadyBooted) {
-        // Non-busy detach errors still block safe deletion; rethrow as StateError
-        // so caller sees a consistent message rather than a partial delete.
-        throw StateError(
-          '${libL10n.fail}: ${libL10n.close} (${libL10n.system}: $err)',
-        );
-      }
+    // Now rather than after the download: none can open meanwhile ([_mutate]).
+    if (into != null && openSessions(id) > 0) {
+      throw StateError('The Linux system is still in use');
     }
-    // A userland is complete or absent; there is no repairing half of one.
-    await RootfsTrees.remove(dir);
-    await _deleteDevStore(id);
-    await dir.create(recursive: true);
+    final profile = LinuxProfile(
+      id: id,
+      distro: distro,
+      version: chosen.version,
+      branch: chosen.branch,
+      label: label ?? into?.label ?? distro.label,
+    );
+    await installRootfs(
+      container: container,
+      profile: profile,
+      release: chosen,
+      mirror: linuxMirror(distro),
+      replacing: into != null,
+      seed: (root) async {
+        await seedBashCompletion(root);
+        await seedHostsAndHostname(root);
+      },
+      beforeSwap: () async {
+        if (into != null) {
+          await _detachOrThrow(id);
+        } else {
+          // Remove any leftover directory from an incomplete legacy in-place
+          // unpack (never listed as a profile, and in the way of commit).
+          await RootfsTrees.remove(Directory(container.joinPath(id)));
+        }
+        await _deleteDevStore(id);
+      },
+      onProgress: onProgress,
+      cancel: cancel,
+    );
+    await _scan();
+    return profile;
+  }
 
-    final archivePath = root.joinPath('rootfs.tar.gz');
-    try {
-      final dio = Dio(
-        BaseOptions(
-          connectTimeout: const Duration(seconds: 30),
-          receiveTimeout: const Duration(minutes: 10),
-        ),
+  /// Unmounts [id]'s filesystems before its tree is removed or replaced.
+  ///
+  /// Retries on [_ebusy] because closing a terminal hangs its shell up
+  /// asynchronously, so `/dev/pts` can remain busy briefly after the last
+  /// session closes. Waiting here rather than in C keeps it off the main
+  /// isolate and out of `attached_lock`.
+  static Future<void> _detachOrThrow(String id) async {
+    var err = detach(id);
+    for (var i = 0; err == _ebusy && i < 10; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      err = detach(id);
+    }
+    if (err < 0) {
+      throw StateError(
+        err == _ebusy
+            ? 'The Linux system is still in use'
+            : 'The Linux system could not be detached ($err)',
       );
-      await dio.download(
-        chosen.source.urlOn(mirror, distro.defaultMirror),
-        archivePath,
-        cancelToken: cancel,
-        // The download is most of the wait, so it owns most of the bar; the
-        // unpacking gets the last tenth.
-        onReceiveProgress: (got, total) =>
-            onProgress?.call(total > 0 ? (got / total) * 0.9 : null),
-      );
-
-      final file = File(archivePath);
-      final digest = (await sha256.bind(file.openRead()).first).toString();
-      if (digest != chosen.source.sha256) {
-        throw StateError(
-          'The system did not match its digest and was discarded. '
-          'Expected ${chosen.source.sha256}, got $digest.',
-        );
-      }
-
-      await RootfsUnpack.extract(
-        file,
-        dir,
-        source: chosen.source,
-        onProgress: onProgress,
-      );
-      // Without these `apk` reaches nothing: the guest's sockets work and an
-      // address literal is fetched fine, but there is no resolver, so every
-      // mirror is a "temporary error" and every package is missing.
-      // Measured on a device by `integration_test/ios_load_test.dart`.
-      await seedResolvConf(root, nameservers: linuxNameservers());
-      await seedRepositories(
-        root,
-        distro: distro,
-        release: chosen,
-        mirror: mirror,
-      );
-      await seedChsh(root, force: true);
-      await seedBashCompletion(root);
-      await seedHostsAndHostname(root);
-      // Last, for the reason Android's marker is last: it is the record that
-      // this finished, so anything that threw above must not leave one.
-      final profile = LinuxProfile(
-        id: id,
-        distro: distro,
-        version: chosen.version,
-        branch: chosen.branch,
-        label: label ?? into?.label ?? distro.label,
-      );
-      await writeGuestTextFile(
-        await rootfsFileForWrite(root, '/${LinuxProfile.marker}'),
-        profile.encode(),
-      );
-      await _scan();
-      return profile;
-    } catch (_) {
-      // Nothing half-installed is left to be mistaken for a working one.
-      await RootfsTrees.remove(dir);
-      await _scan();
-      rethrow;
-    } finally {
-      final leftover = File(archivePath);
-      if (await leftover.exists()) await leftover.delete();
     }
   }
 
@@ -421,8 +375,9 @@ abstract final class IosRootfs {
     if (expected != null && current != expected) {
       throw StateError('The Linux system changed before it could be deleted');
     }
-    final root = rootOf(id);
-    if (root == null) return;
+    final container = _container;
+    if (container == null) return;
+    final root = container.joinPath(id);
     if (await FileSystemEntity.type(root, followLinks: false) !=
         FileSystemEntityType.directory) {
       throw StateError('The Linux system directory is no longer available');
@@ -430,59 +385,14 @@ abstract final class IosRootfs {
     if (openSessions(id) > 0) {
       throw StateError('The Linux system is still in use');
     }
-    // Before the directory goes: its `/dev` is a fakefs whose database is
-    // deleted with it (in [_devStore]), and the engine keeps the name attached
-    // until told otherwise.
-    //
-    // And only if that worked. Deleting the system under a mount that is still
-    // live takes the database with it, and the next thing the engine reads
-    // through that mount is a sqlite I/O error — which it answers with
-    // `die()`, parking whichever thread asked. Seen on a device as the whole
-    // app freezing a few seconds after a system was deleted.
-    // Retried, because the usual reason this fails is that it was asked too
-    // soon. Closing a terminal hangs its process up; the shell then has to be
-    // scheduled, take the signal and exit before the pty it held stops
-    // counting against `/dev/pts`, and deleting the system is one tap later.
-    // Measured on a device: the first attempt answers `_EBUSY` and names
-    // `/alpine/dev/pts`.
-    //
-    // Waiting here rather than inside the engine keeps it off the main
-    // isolate: `detach` is a blocking call, and looping it in C would hold
-    // both the app and `attached_lock` for as long as it took.
-    //
-    // Retrying is only worth it for the one error that time fixes. `detach`
-    // answers `_EBUSY` (-16) while something still holds a mount, and anything
-    // else — a name it will not accept, a machine that was never booted — will
-    // say the same thing on the tenth attempt as on the first. Ten identical
-    // failures then became "still in use", which was how deleting a system
-    // that had been installed but never opened became impossible.
-    var err = detach(id);
-    for (var i = 0; err == _ebusy && i < 10; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      err = detach(id);
-    }
-    if (err < 0) {
-      // Says which, rather than naming a cause it does not know. The number
-      // reaches here from two errno namespaces — the guest's for an unmount,
-      // the host's for a rejected name — so this cannot claim to read it.
-      // No advice attached any more. It used to say to restart the app, which
-      // was true while a session's terminal was released only when its task
-      // was reaped and nothing reaped one — `close_session` gives it up at
-      // hangup now (ShellBox #27), so a system that is genuinely busy has
-      // something running in it rather than something left over from a
-      // terminal that is already closed.
-      throw StateError(
-        err == _ebusy
-            ? 'The Linux system is still in use'
-            : 'The Linux system could not be detached ($err)',
-      );
-    }
-    // Remove from cache before the recursive delete so a concurrent
-    // applyNetSettings mid-iteration skips this profile and does not
-    // recreate its repository file after the tree was removed.
+    // Detach before deleting the tree: its `/dev` is a fakefs whose database
+    // in [_devStore] is deleted with it, and deleting under a live mount causes
+    // sqlite I/O errors that park the engine.
+    await _detachOrThrow(id);
+    // Remove from cache before deleting so a concurrent applyNetSettings
+    // mid-iteration skips this profile and does not recreate files inside it.
     _profiles.removeWhere((e) => e.id == id);
-    final dir = Directory(root);
-    await RootfsTrees.remove(dir);
+    await RootfsTrees.discard(container, id);
     await _deleteDevStore(id);
     await _scan();
   }
@@ -525,6 +435,7 @@ abstract final class IosRootfs {
       'linux-dev',
     );
     await _mutate(() async {
+      unawaited((await RootfsTrees.sweep(_container!)).deleted);
       await _scan();
       for (final profile in _profiles) {
         final root = rootOf(profile.id);
