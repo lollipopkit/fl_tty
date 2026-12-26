@@ -175,8 +175,13 @@ abstract final class AndroidRootfs {
         // Repairs a rootfs unpacked before either existed, and carries a fix to
         // the script itself into one already installed. Writes the resolver only
         // when absent, so one pointed at its owner's own keeps it.
-        await seedResolvConf(root, nameservers: linuxNameservers());
-        await seedChsh(root);
+        try {
+          await seedResolvConf(root, nameservers: linuxNameservers());
+          await seedChsh(root);
+        } catch (e, s) {
+          // The others are not to go without for it.
+          Loggers.app.warning('Repair ${profile.id}', e, s);
+        }
       }
     });
   }

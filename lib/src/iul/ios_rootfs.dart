@@ -440,48 +440,53 @@ abstract final class IosRootfs {
       for (final profile in _profiles) {
         final root = rootOf(profile.id);
         if (root == null) continue;
-        // Where `/dev` was kept before [_devStore]: nothing has it open yet,
-        // and it is made again where it belongs.
-        // TODO: remove once no install can still have one in its tree.
-        final oldDev = Directory(root.joinPath('.dev'));
-        if (await oldDev.exists()) await oldDev.delete(recursive: true);
-        repairGuestModes(root);
-        // A system unpacked before [install] seeded a resolver has none, and
-        // nothing else would ever give it one. Writes only when absent, so a
-        // guest pointed at its owner's own resolver keeps it.
-        await seedResolvConf(root, nameservers: linuxNameservers());
-        // Repairs a system unpacked before either existed, and carries a fix to
-        // the script itself into one already installed.
-        await seedChsh(root);
-        await seedBashCompletion(root);
-        await seedHostsAndHostname(root);
-        // Ubuntu base lacks ca-certificates; rewrite any HTTPS apt source to
-        // HTTP so initial `apt update` works without certificate verification failure.
-        if (profile.distro == LinuxDistro.ubuntu &&
-            !File(
-              root.joinPath('etc/ssl/certs/ca-certificates.crt'),
-            ).existsSync()) {
-          final sources = File(
-            root.joinPath('etc/apt/sources.list.d/ubuntu.sources'),
-          );
-          if (await sources.exists()) {
-            try {
-              if ((await sources.readAsString()).contains('https://')) {
-                final release = profile.branch.isEmpty
-                    ? null
-                    : profile.distro.info.releases.firstWhereOrNull(
-                        (r) => r.branch == profile.branch,
-                      );
-                if (profile.branch.isNotEmpty && release == null) continue;
-                await seedRepositories(
-                  root,
-                  distro: profile.distro,
-                  mirror: linuxMirror(profile.distro),
-                  release: release,
-                );
-              }
-            } catch (_) {}
+        try {
+          // Where `/dev` was kept before [_devStore]: nothing has it open yet,
+          // and it is made again where it belongs.
+          // TODO: remove once no install can still have one in its tree.
+          final oldDev = Directory(root.joinPath('.dev'));
+          if (await oldDev.exists()) await oldDev.delete(recursive: true);
+          repairGuestModes(root);
+          // A system unpacked before [install] seeded a resolver has none, and
+          // nothing else would ever give it one. Writes only when absent, so a
+          // guest pointed at its owner's own resolver keeps it.
+          await seedResolvConf(root, nameservers: linuxNameservers());
+          // Repairs a system unpacked before either existed, and carries a fix to
+          // the script itself into one already installed.
+          await seedChsh(root);
+          await seedBashCompletion(root);
+          await seedHostsAndHostname(root);
+          // Ubuntu base lacks ca-certificates; rewrite any HTTPS apt source to
+          // HTTP so initial `apt update` works without certificate verification failure.
+          if (profile.distro == LinuxDistro.ubuntu &&
+              !File(
+                root.joinPath('etc/ssl/certs/ca-certificates.crt'),
+              ).existsSync()) {
+            final sources = File(
+              root.joinPath('etc/apt/sources.list.d/ubuntu.sources'),
+            );
+            if (await sources.exists()) {
+              try {
+                if ((await sources.readAsString()).contains('https://')) {
+                  final release = profile.branch.isEmpty
+                      ? null
+                      : profile.distro.info.releases.firstWhereOrNull(
+                          (r) => r.branch == profile.branch,
+                        );
+                  if (profile.branch.isNotEmpty && release == null) continue;
+                  await seedRepositories(
+                    root,
+                    distro: profile.distro,
+                    mirror: linuxMirror(profile.distro),
+                    release: release,
+                  );
+                }
+              } catch (_) {}
+            }
           }
+        } catch (e, s) {
+          // The others are not to go without for it.
+          Loggers.app.warning('Repair ${profile.id}', e, s);
         }
       }
     });
