@@ -101,7 +101,11 @@ void main() {
           ..writeAsStringSync('nameserver 192.168.1.1\n');
         final link = Link(resolv().path)..createSync('../run/resolv.conf');
 
-        await seedResolvConf(root.path, nameservers: const ['8.8.8.8']);
+        await seedResolvConf(
+          root.path,
+          nameservers: const ['8.8.8.8'],
+          overwrite: true,
+        );
 
         expect(link.existsSync(), isFalse);
         expect(resolv().readAsStringSync(), 'nameserver 8.8.8.8\n');
@@ -116,11 +120,39 @@ void main() {
         ..writeAsStringSync('nameserver 192.168.1.1\n');
       final link = Link(resolv().path)..createSync('/run/resolv.conf');
 
-      await seedResolvConf(root.path, nameservers: const ['8.8.8.8']);
+      await seedResolvConf(
+        root.path,
+        nameservers: const ['8.8.8.8'],
+        overwrite: true,
+      );
 
       expect(link.existsSync(), isFalse);
       expect(resolv().readAsStringSync(), 'nameserver 8.8.8.8\n');
       expect(target.readAsStringSync(), 'nameserver 192.168.1.1\n');
+    });
+
+    test('a link to a resolver of its own is kept', () async {
+      await Directory('${root.path}/etc').create(recursive: true);
+      await Directory('${root.path}/run/resolvconf').create(recursive: true);
+      final own = File('${root.path}/run/resolvconf/resolv.conf')
+        ..writeAsStringSync('search lan\nnameserver 192.168.1.1\n');
+      for (final to in [
+        '/run/resolvconf/resolv.conf',
+        '../run/resolvconf/resolv.conf',
+      ]) {
+        final link = Link(resolv().path)..createSync(to);
+        await seedResolvConf(root.path, nameservers: const ['8.8.8.8']);
+        expect(link.targetSync(), to);
+        link.deleteSync();
+      }
+
+      // One to nothing says so, and is left as it is.
+      own.deleteSync();
+      Link(resolv().path).createSync('../run/resolvconf/resolv.conf');
+      await expectLater(
+        seedResolvConf(root.path, nameservers: const ['8.8.8.8']),
+        throwsStateError,
+      );
     });
 
     test('is written for a userland unpacked before it existed', () async {

@@ -336,8 +336,9 @@ Future<String> _readHead(File file) async {
 /// [overwrite] false writes only when there is none — the install path, and the
 /// startup path that repairs a system unpacked before any of this existed. A
 /// guest whose owner has since pointed it at their own resolver by editing the
-/// file is not one to overwrite behind their back. The settings page passes
-/// true, because there the owner is the one asking.
+/// file, or by what keeps it for them (`resolvconf` makes it a link), is not one
+/// to overwrite behind their back. The settings page passes true, because there
+/// the owner is the one asking.
 ///
 /// [nameservers] rather than reading the setting here: what this does is write
 /// a file, and a function that writes a file is worth being able to call
@@ -347,24 +348,35 @@ Future<void> seedResolvConf(
   required List<String> nameservers,
   bool overwrite = false,
 }) async {
+  // Before the link is replaced, which the file for writing is made by.
+  if (!overwrite && await _namesResolver(root)) return;
   final conf = await rootfsFileForWrite(
     root,
     '/etc/resolv.conf',
     replaceFinalSymlink: true,
   );
-  if (!overwrite && await conf.exists()) {
-    try {
-      final content = await conf.readAsString();
-      final hasNameserver = content
-          .split('\n')
-          .any((line) => line.trimLeft().startsWith('nameserver'));
-      if (hasNameserver) return;
-    } catch (_) {}
-  }
   await writeGuestTextFile(
     conf,
     nameservers.map((e) => 'nameserver $e\n').join(),
   );
+}
+
+/// Whether the guest under [root] has a resolver, in the file itself or in the
+/// one it is a link to.
+Future<bool> _namesResolver(String root) async {
+  var guest = '/etc/resolv.conf';
+  final file = '$root$guest';
+  if (await FileSystemEntity.isLink(file)) {
+    final target = await Link(file).target();
+    // The guest's, whose root is not this process's.
+    guest = target.startsWith('/') ? target : '/etc/$target';
+  }
+  final host = await resolveWithinRoot(root, guest);
+  if (host == null) return false;
+  final content = await _readHead(File(host));
+  return content
+      .split('\n')
+      .any((line) => line.trimLeft().startsWith('nameserver'));
 }
 
 /// Where the package manager looks, pinned to the branch the rootfs came from.
