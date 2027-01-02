@@ -162,7 +162,7 @@ void main() {
   }, skip: Platform.isWindows ? 'requires POSIX file modes' : null);
 
   test(
-    'recording special bits preserves existing uid/gid in com.flul.meta',
+    'recording metadata migrates legacy 12-byte com.flul.meta and preserves 16-byte com.lollipopkit.iul.meta',
     () async {
       final target = Directory('${dir.path}/meta-tmp')..createSync();
       final process = DynamicLibrary.process();
@@ -176,31 +176,77 @@ void main() {
       >('getxattr');
 
       final pathPtr = target.path.toNativeUtf8();
-      final namePtr = 'com.flul.meta'.toNativeUtf8();
-      final buf = malloc<Uint32>(3);
+      final namePtr = 'com.lollipopkit.iul.meta'.toNativeUtf8();
+      final legacyPtr = 'com.flul.meta'.toNativeUtf8();
+      final buf = malloc<Uint32>(4);
       try {
-        final words = buf.asTypedList(3);
+        final words = buf.asTypedList(4);
+        // Legacy 12-byte `com.flul.meta` record with uid/gid set.
         words[0] = 42;
         words[1] = 84;
         words[2] = 0;
         expect(
-          setxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 12, 0, 1),
+          setxattr(pathPtr.cast(), legacyPtr.cast(), buf.cast(), 12, 0, 1),
           0,
         );
 
-        recordSpecialBitsForTest(target.path, 0x200);
+        expect(recordSpecialBitsForTest(target.path, 0x200), isTrue);
 
-        words.fillRange(0, 3, 0);
+        // Migrated into 16-byte `com.lollipopkit.iul.meta` and legacy removed.
+        words.fillRange(0, 4, 0);
         expect(
-          getxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 12, 0, 1),
-          12,
+          getxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+          16,
         );
         expect(words[0], 42);
         expect(words[1], 84);
         expect(words[2], 0x200);
+        expect(words[3], 0xFFFFFFFF);
+        expect(
+          getxattr(pathPtr.cast(), legacyPtr.cast(), buf.cast(), 16, 0, 1),
+          -1,
+        );
+
+        // Existing 16-byte record with uid, gid, and full_mode (0444).
+        words[0] = 100;
+        words[1] = 65534;
+        words[2] = 0xFFFFFFFF;
+        words[3] = 0x124; // 0444
+        expect(
+          setxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+          0,
+        );
+
+        expect(recordSpecialBitsForTest(target.path, 0x800), isTrue);
+
+        words.fillRange(0, 4, 0);
+        expect(
+          getxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+          16,
+        );
+        expect(words[0], 100);
+        expect(words[1], 65534);
+        expect(words[2], 0x800);
+        expect(words[3], 0x924); // 04444 (preserves rwx + merges S_ISUID)
+
+        // Explicit fullMode keeps special_bits consistent with fullMode.
+        expect(
+          recordSpecialBitsForTest(target.path, 0, fullMode: 0x3ff), // 01777
+          isTrue,
+        );
+        words.fillRange(0, 4, 0);
+        expect(
+          getxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+          16,
+        );
+        expect(words[0], 100);
+        expect(words[1], 65534);
+        expect(words[2], 0x200);
+        expect(words[3], 0x3ff);
       } finally {
         malloc.free(pathPtr);
         malloc.free(namePtr);
+        malloc.free(legacyPtr);
         malloc.free(buf);
       }
     },
@@ -210,7 +256,7 @@ void main() {
   );
 
   test(
-    'chmodGuestFile applies 0000 mode and records special bits on read-only 0555 files',
+    'chmodGuestFile applies 0000 mode, preserves host rw/rwx invariants, and keeps 0200 metadata intact',
     () async {
       final zeroFile = File('${dir.path}/zero')..writeAsStringSync('x');
       chmodGuestFile(zeroFile.path, 0);
@@ -218,27 +264,137 @@ void main() {
       chmodGuestFile(zeroFile.path, 0x1a4);
 
       if (Platform.isMacOS || Platform.isIOS) {
-        final roFile = File('${dir.path}/suid-ro')..writeAsStringSync('bin');
-        chmodGuestFile(roFile.path, 0x16d); // 0555
-        recordSpecialBitsForTest(roFile.path, 0x800); // 04000
-
         final process = DynamicLibrary.process();
+        final setxattr = process.lookupFunction<
+          Int Function(Pointer<Char>, Pointer<Char>, Pointer<Void>, Size, Uint32, Int),
+          int Function(Pointer<Char>, Pointer<Char>, Pointer<Void>, int, int, int)
+        >('setxattr');
         final getxattr = process.lookupFunction<
           IntPtr Function(Pointer<Char>, Pointer<Char>, Pointer<Void>, Size, Uint32, Int),
           int Function(Pointer<Char>, Pointer<Char>, Pointer<Void>, int, int, int)
         >('getxattr');
-        final pathPtr = roFile.path.toNativeUtf8();
-        final namePtr = 'com.flul.meta'.toNativeUtf8();
-        final buf = malloc<Uint32>(3);
+
+        final namePtr = 'com.lollipopkit.iul.meta'.toNativeUtf8();
+        final buf = malloc<Uint32>(4);
         try {
-          expect(
-            getxattr(pathPtr.cast(), namePtr.cast(), buf.cast(), 12, 0, 1),
-            12,
-          );
-          expect(buf.asTypedList(3)[2], 0x800);
-          expect(roFile.statSync().mode & 0xfff, 0x16d);
+          // 1. Read-only 0555 file -> widens to 0755 (| 0600) and stores 04555.
+          final roFile = File('${dir.path}/suid-ro')..writeAsStringSync('bin');
+          chmodGuestFile(roFile.path, 0x16d); // 0555
+          expect(recordSpecialBitsForTest(roFile.path, 0x800), isTrue);
+          final roPath = roFile.path.toNativeUtf8();
+          try {
+            expect(
+              getxattr(roPath.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              16,
+            );
+            final words = buf.asTypedList(4);
+            expect(words[0], 0xFFFFFFFF);
+            expect(words[1], 0xFFFFFFFF);
+            expect(words[2], 0x800);
+            expect(words[3], 0x96d); // 04555
+            expect(roFile.statSync().mode & 0xfff, 0x1ed); // 0755 (| 0600)
+          } finally {
+            malloc.free(roPath);
+          }
+
+          // 2. Write-only 0200 file with existing uid/gid/full_mode: must widen
+          // BEFORE reading xattr so existing owner is never wiped on EACCES.
+          final woFile = File('${dir.path}/wo-owned')..writeAsStringSync('sec');
+          final woPath = woFile.path.toNativeUtf8();
+          try {
+            final words = buf.asTypedList(4);
+            words[0] = 42;
+            words[1] = 65534;
+            words[2] = 0xFFFFFFFF;
+            words[3] = 0x080; // 0200
+            expect(
+              setxattr(woPath.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              0,
+            );
+            // Force host mode to 0200 directly without clearing xattr.
+            final chmod = process.lookupFunction<
+              Int Function(Pointer<Char>, Uint16),
+              int Function(Pointer<Char>, int)
+            >('chmod');
+            expect(chmod(woPath.cast(), 0x080), 0);
+
+            expect(recordSpecialBitsForTest(woFile.path, 0x400), isTrue); // S_ISGID
+            words.fillRange(0, 4, 0);
+            expect(
+              getxattr(woPath.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              16,
+            );
+            expect(words[0], 42);
+            expect(words[1], 65534);
+            expect(words[2], 0x400);
+            expect(words[3], 0x480); // 02200
+            expect(woFile.statSync().mode & 0xfff, 0x180); // 0600 (| 0600)
+          } finally {
+            malloc.free(woPath);
+          }
+
+          // 3. 0600 directory -> widens to 0700 (| 0700) and stores 01600.
+          final dir600 = Directory('${dir.path}/dir-600')..createSync();
+          chmodGuestFile(dir600.path, 0x180); // 0600
+          expect(recordSpecialBitsForTest(dir600.path, 0x200), isTrue);
+          final dirPath = dir600.path.toNativeUtf8();
+          try {
+            expect(
+              getxattr(dirPath.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              16,
+            );
+            final words = buf.asTypedList(4);
+            expect(words[2], 0x200);
+            expect(words[3], 0x380); // 01600
+            expect(dir600.statSync().mode & 0xfff, 0x1c0); // 0700 (| 0700)
+          } finally {
+            malloc.free(dirPath);
+          }
+
+          // 4. Subsequent chmodGuestFile clears stale mode-only metadata (OCI layer override).
+          chmodGuestFile(dir600.path, 0x1ed); // 0755
+          final dirPath2 = dir600.path.toNativeUtf8();
+          try {
+            expect(dir600.statSync().mode & 0xfff, 0x1ed);
+            expect(
+              getxattr(dirPath2.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              -1,
+            );
+          } finally {
+            malloc.free(dirPath2);
+          }
+
+          // 5. chmodGuestFile from an unreadable 0000 file with existing metadata
+          // still clears stale mode-only metadata once readable.
+          final staleZero = File('${dir.path}/stale-zero')
+            ..writeAsStringSync('z');
+          final staleZeroPath = staleZero.path.toNativeUtf8();
+          try {
+            final words = buf.asTypedList(4);
+            words[0] = 0xFFFFFFFF;
+            words[1] = 0xFFFFFFFF;
+            words[2] = 0xFFFFFFFF;
+            words[3] = 0x080; // stale 0200 full_mode
+            expect(
+              setxattr(staleZeroPath.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              0,
+            );
+            final chmod = process.lookupFunction<
+              Int Function(Pointer<Char>, Uint16),
+              int Function(Pointer<Char>, int)
+            >('chmod');
+            expect(chmod(staleZeroPath.cast(), 0), 0);
+
+            chmodGuestFile(staleZero.path, 0x1a4); // 0644
+            expect(staleZero.statSync().mode & 0xfff, 0x1a4);
+            expect(
+              getxattr(staleZeroPath.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+              -1,
+            );
+          } finally {
+            malloc.free(staleZeroPath);
+          }
         } finally {
-          malloc.free(pathPtr);
           malloc.free(namePtr);
           malloc.free(buf);
         }
@@ -248,15 +404,36 @@ void main() {
   );
 
   test(
-    'recordSpecialBitsForTest does not follow symlinks into chmod',
+    'chmodGuestFile and recordSpecialBitsForTest ignore symlinks without modifying targets or xattrs',
     () async {
       final target = File('${dir.path}/target-ro')..writeAsStringSync('keep');
       chmodGuestFile(target.path, 0x124); // 0444
       final link = Link('${dir.path}/sym-link')..createSync(target.path);
 
-      recordSpecialBitsForTest(link.path, 0x800);
+      chmodGuestFile(link.path, 0x1ff); // must not follow into target
+      expect(recordSpecialBitsForTest(link.path, 0x800), isFalse);
 
       expect(target.statSync().mode & 0xfff, 0x124);
+      if (Platform.isMacOS || Platform.isIOS) {
+        final process = DynamicLibrary.process();
+        final getxattr = process.lookupFunction<
+          IntPtr Function(Pointer<Char>, Pointer<Char>, Pointer<Void>, Size, Uint32, Int),
+          int Function(Pointer<Char>, Pointer<Char>, Pointer<Void>, int, int, int)
+        >('getxattr');
+        final linkPtr = link.path.toNativeUtf8();
+        final namePtr = 'com.lollipopkit.iul.meta'.toNativeUtf8();
+        final buf = malloc<Uint32>(4);
+        try {
+          expect(
+            getxattr(linkPtr.cast(), namePtr.cast(), buf.cast(), 16, 0, 1),
+            -1,
+          );
+        } finally {
+          malloc.free(linkPtr);
+          malloc.free(namePtr);
+          malloc.free(buf);
+        }
+      }
     },
     skip: Platform.isWindows ? 'requires POSIX file modes' : null,
   );
